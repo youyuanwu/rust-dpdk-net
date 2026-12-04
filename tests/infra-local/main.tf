@@ -273,6 +273,12 @@ resource "libvirt_domain" "vm1" {
           model = {
             type = "virtio"
           }
+          driver = {
+            name            = "qemu"
+            queues          = 2
+            rss             = "on"
+            rss_hash_report = "on"
+          }
           source = {
             network = {
               network = "dpdk-data-net"

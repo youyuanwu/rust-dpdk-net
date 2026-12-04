@@ -334,12 +334,20 @@ binary explicitly rather than unwinding while other lcores may still access nati
 resources. The fixture must never change host NIC bindings, routes, hugepage
 allocation, or unrelated runtime files.
 
-## Separate RSS Configuration Gate
+## VM Multi-Queue Smoke Test
 
 Extend the existing [local QEMU infrastructure](../../tests/infra-local/README.md)
 rather than building another VM framework.
 
-The gate should:
+The existing VM HTTP E2E is configured to run its server with two queues.
+The server's data NIC enables QEMU's in-process RSS while retaining KVM CPU
+acceleration. Existing HTTP and benchmark requests provide smoke coverage;
+the test does not assert exact RSS settings, queue coverage, or flow placement.
+
+### Optional RSS Configuration Gate
+
+A dedicated RSS correctness gate is outside the smoke test's scope. If added
+later, it should:
 
 1. Define the intended RSS key, enabled hash types, and complete RETA in the test
    fixture independently of PMD readback. Record expected queue assignments for
@@ -388,7 +396,8 @@ particular physical NIC. Physical NIC runs remain an optional compatibility gate
 
    It has also been verified on noncontiguous CPUs and with insufficient CPU
    affinity to check the prerequisite diagnostic.
-3. Next, extend the existing VM E2E job for effective RSS configuration and steering.
+3. The existing VM HTTP E2E is configured as an RSS-enabled two-queue smoke test.
+   Exact RSS configuration and steering assertions remain optional future work.
 
 Do not expand the first stage into outbound source-port steering, NIC benchmarking,
 or a custom PMD. Outbound client affinity can later use a separately declared
