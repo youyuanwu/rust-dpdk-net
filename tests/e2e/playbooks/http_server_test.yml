@@ -121,7 +121,7 @@
       {%- elif (server_mode | default('dpdk')) == 'kimojio-poll' -%}
       --mode kimojio-poll
       {%- elif hostvars['vm1'].is_local | default(false) -%}
-      --interface {{ hostvars['vm1'].dpdk_interface | default('enp0s4') }} --backlog 200 --ip-addr {{ hostvars['vm1'].private_ip2 }} --gateway 10.0.1.1 --hw-queues 1
+      --interface {{ hostvars['vm1'].dpdk_interface | default('enp0s4') }} --backlog 200 --ip-addr {{ hostvars['vm1'].private_ip2 }} --gateway 10.0.1.1 --hw-queues 2
       {%- else -%}
       --interface {{ hostvars['vm1'].dpdk_interface | default('eth1') }} --backlog 200
       {%- endif -%}

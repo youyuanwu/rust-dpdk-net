@@ -14,6 +14,11 @@ Terraform configuration for provisioning QEMU/KVM virtual machines for DPDK test
 The GitHub Actions E2E job requires `/dev/kvm` and libvirt KVM support, then
 verifies both VMs use KVM. It fails rather than falling back to software emulation.
 
+The existing local HTTP E2E is configured as a two-queue smoke test. VM1's DPDK
+NIC uses QEMU's in-process RSS (`rss=on`, `hash=on`, with vhost-net disabled);
+KVM CPU acceleration remains enabled. VM1 needs at least two vCPUs. This checks
+startup and HTTP traffic, not exact RSS settings or per-flow queue placement.
+
 ## Prerequisites
 
 1. **Install QEMU/KVM and libvirt:**
