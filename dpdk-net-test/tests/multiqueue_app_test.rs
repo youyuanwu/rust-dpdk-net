@@ -17,6 +17,7 @@ use smoltcp::wire::{
     ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress,
     IpCidr, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
 };
+use std::collections::HashSet;
 use std::future::{Future, poll_fn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -36,12 +37,24 @@ struct Flow {
     queue: u16,
 }
 
-// Independently calculated Toeplitz fixtures; the first flow must use queue 1.
-const FLOWS: [Flow; 4] = [
+impl Flow {
+    fn queue(self, queue_count: u16) -> u16 {
+        self.queue % queue_count
+    }
+}
+
+// Independently calculated four-queue fixtures; two-queue RETA folds queue IDs modulo 2.
+// The first flow uses the highest nonzero queue before queue 0 handles any TCP.
+const FLOWS: [Flow; 8] = [
     Flow {
-        port: 50001,
-        hash: 0x2eae04dd,
-        queue: 1,
+        port: 50009,
+        hash: 0x5cfdd0e7,
+        queue: 3,
+    },
+    Flow {
+        port: 50011,
+        hash: 0x95b2800f,
+        queue: 3,
     },
     Flow {
         port: 50000,
@@ -49,14 +62,29 @@ const FLOWS: [Flow; 4] = [
         queue: 0,
     },
     Flow {
+        port: 50002,
+        hash: 0x757ff5e4,
+        queue: 0,
+    },
+    Flow {
+        port: 50001,
+        hash: 0x2eae04dd,
+        queue: 1,
+    },
+    Flow {
         port: 50003,
         hash: 0xe7e15435,
         queue: 1,
     },
     Flow {
-        port: 50002,
-        hash: 0x757ff5e4,
-        queue: 0,
+        port: 50008,
+        hash: 0xce637136,
+        queue: 2,
+    },
+    Flow {
+        port: 50010,
+        hash: 0x072c21de,
+        queue: 2,
     },
 ];
 
@@ -168,15 +196,16 @@ enum Event {
     Closed { queue: u16 },
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct Report {
-    lcores: [Option<u32>; 2],
+    queues: u16,
+    lcores: Vec<Option<u32>>,
     echoes: [[bool; ROUNDS]; FLOWS.len()],
-    closed: [bool; 2],
+    closed: Vec<bool>,
     ingress: [usize; FLOWS.len()],
     egress: [usize; FLOWS.len()],
     arp_replies: usize,
-    arp_requests: [usize; 2],
+    arp_requests: Vec<usize>,
 }
 
 fn flow_index(port: u16) -> dpdk_net::Result<usize> {
@@ -187,6 +216,19 @@ fn flow_index(port: u16) -> dpdk_net::Result<usize> {
 }
 
 impl Report {
+    fn new(queues: u16) -> Self {
+        Self {
+            queues,
+            lcores: vec![None; usize::from(queues)],
+            echoes: [[false; ROUNDS]; FLOWS.len()],
+            closed: vec![false; usize::from(queues)],
+            ingress: [0; FLOWS.len()],
+            egress: [0; FLOWS.len()],
+            arp_replies: 0,
+            arp_requests: vec![0; usize::from(queues)],
+        }
+    }
+
     fn record(&mut self, event: Event) -> dpdk_net::Result<()> {
         match event {
             Event::Ready { queue, lcore } => {
@@ -200,7 +242,10 @@ impl Report {
             }
             Event::Echo { queue, port, round } => {
                 let index = flow_index(port)?;
-                if queue != FLOWS[index].queue || round >= ROUNDS || self.echoes[index][round] {
+                if queue != FLOWS[index].queue(self.queues)
+                    || round >= ROUNDS
+                    || self.echoes[index][round]
+                {
                     return Err(format!(
                         "Incorrect or duplicate echo event for {port}/{round} on queue {queue}"
                     )
@@ -223,8 +268,10 @@ impl Report {
     }
 
     fn validate(&self) -> dpdk_net::Result<()> {
-        if self.lcores.iter().any(Option::is_none) || self.lcores[0] == self.lcores[1] {
-            return Err("Expected two distinct EAL workers".into());
+        if self.lcores.iter().any(Option::is_none)
+            || self.lcores.iter().collect::<HashSet<_>>().len() != usize::from(self.queues)
+        {
+            return Err(format!("Expected {} distinct EAL workers", self.queues).into());
         }
         if self.echoes.iter().flatten().any(|echoed| !echoed)
             || self.ingress.iter().any(|count| *count < ROUNDS + 2)
@@ -233,8 +280,12 @@ impl Report {
         {
             return Err(format!("Incomplete flow/queue coverage: {self:?}").into());
         }
-        if self.arp_replies == 0 || self.arp_requests[1] == 0 {
-            return Err("Queue 1 did not demonstrate ARP resolution through queue 0".into());
+        let first_queue = FLOWS[0].queue(self.queues);
+        if self.arp_replies == 0 || self.arp_requests[usize::from(first_queue)] == 0 {
+            return Err(format!(
+                "Queue {first_queue} did not demonstrate ARP resolution through queue 0"
+            )
+            .into());
         }
         Ok(())
     }
@@ -264,9 +315,13 @@ async fn bounded<F: Future>(future: F, operation: &str) -> dpdk_net::Result<F::O
     .await
 }
 
-async fn serve_worker(ctx: WorkerContext, events: &mpsc::Sender<Event>) -> dpdk_net::Result<()> {
+async fn serve_worker(
+    ctx: WorkerContext,
+    events: &mpsc::Sender<Event>,
+    queues: u16,
+) -> dpdk_net::Result<()> {
     let queue = ctx.queue_id;
-    if queue >= 2 {
+    if queue >= queues {
         return Err("Unexpected application queue".into());
     }
     let mut listener = TcpListener::bind(&ctx.reactor, SERVER_PORT, 4096, 4096)?;
@@ -274,7 +329,7 @@ async fn serve_worker(ctx: WorkerContext, events: &mpsc::Sender<Event>) -> dpdk_
         queue,
         lcore: ctx.lcore.id(),
     })?;
-    for _ in FLOWS.iter().filter(|flow| flow.queue == queue) {
+    for _ in FLOWS.iter().filter(|flow| flow.queue(queues) == queue) {
         let stream = bounded(listener.accept(), "accept").await??;
         for round in 0..ROUNDS {
             let mut request = [0; MESSAGE_LEN];
@@ -288,7 +343,7 @@ async fn serve_worker(ctx: WorkerContext, events: &mpsc::Sender<Event>) -> dpdk_
             }
             let port = u16::from_be_bytes([request[0], request[1]]);
             let flow = FLOWS[flow_index(port)?];
-            if flow.queue != queue || request != message(port, round) {
+            if flow.queue(queues) != queue || request != message(port, round) {
                 return Err(format!("Incorrect request on queue {queue}, flow {port}").into());
             }
             bounded(stream.send(&request), "echo").await??;
@@ -319,6 +374,7 @@ impl Peer {
         port: Arc<RingPort>,
         pool: Arc<MemPool>,
         events: mpsc::Receiver<Event>,
+        queues: u16,
     ) -> dpdk_net::Result<Self> {
         let mut device = DpdkDevice::new(
             RxQueue::new(port.dev.port_id(), 0),
@@ -344,9 +400,9 @@ impl Peer {
             server,
             port,
             pool,
-            rss: SoftwareRss::new((0..128).map(|index| index % 2).collect(), 2)?,
+            rss: SoftwareRss::new((0..128).map(|index| index % queues).collect(), queues)?,
             events,
-            report: Report::default(),
+            report: Report::new(queues),
         })
     }
 
@@ -355,7 +411,7 @@ impl Peer {
             let (queue, flow) = self.rss.route(packet.mbuf.data())?;
             if let Some((port, hash)) = flow {
                 let index = flow_index(port)?;
-                if hash != FLOWS[index].hash || queue != FLOWS[index].queue {
+                if hash != FLOWS[index].hash || queue != FLOWS[index].queue(self.report.queues) {
                     return Err(
                         format!("Steering disagrees with known fixture for flow {port}").into(),
                     );
@@ -373,9 +429,9 @@ impl Peer {
                 .enqueue(packet)
                 .map_err(|_| format!("Server RX ring {queue} is full"))?;
         }
-        for queue in 0..2 {
+        for (queue, ring) in self.server.tx.iter().enumerate() {
             // Workers cannot return until this controller finishes; their app pool is alive.
-            while let Some(bytes) = unsafe { self.server.tx[queue].dequeue_bytes() } {
+            while let Some(bytes) = unsafe { ring.dequeue_bytes() } {
                 match parse_frame(&bytes)? {
                     Frame::Arp { reply: false } => self.report.arp_requests[queue] += 1,
                     Frame::Arp { reply: true } => {}
@@ -389,7 +445,7 @@ impl Peer {
                         if source != SERVER_IP
                             || destination != PEER_IP
                             || source_port != SERVER_PORT
-                            || usize::from(FLOWS[index].queue) != queue
+                            || usize::from(FLOWS[index].queue(self.report.queues)) != queue
                         {
                             return Err("Server transmitted a flow from the wrong worker".into());
                         }
@@ -518,11 +574,23 @@ fn fail_native_test(error: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+fn queue_count() -> dpdk_net::Result<u16> {
+    match std::env::var("DPDK_NET_TEST_QUEUES") {
+        Ok(value) if value == "2" => Ok(2),
+        Ok(value) if value == "4" => Ok(4),
+        Err(std::env::VarError::NotPresent) => Ok(2),
+        Ok(value) => Err(format!("DPDK_NET_TEST_QUEUES must be 2 or 4, got {value:?}").into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[test]
 fn multiqueue_app_tcp_echo() -> dpdk_net::Result<()> {
     let _watchdog = Watchdog::new(Duration::from_secs(20))?;
+    let queues = queue_count()?;
+    println!("Running application TCP/ARP coverage with {queues} queues");
     let name = format!("appmq_{}", std::process::id());
-    let _eal = init_eal(&name)?;
+    let _eal = init_eal(&name, queues)?;
     let ports_before = EthDev::count_avail();
     let pool = Arc::new(MemPool::create(
         name.as_str(),
@@ -532,7 +600,7 @@ fn multiqueue_app_tcp_echo() -> dpdk_net::Result<()> {
             .data_room_size(2176),
     )?);
     let available = pool.avail_count();
-    let server = Arc::new(RingPort::new(&name, 2, 256, &pool, None)?);
+    let server = Arc::new(RingPort::new(&name, queues, 256, &pool, None)?);
     let mut peer_port = RingPort::new(
         &format!("peer_{}", std::process::id()),
         1,
@@ -553,7 +621,8 @@ fn multiqueue_app_tcp_echo() -> dpdk_net::Result<()> {
             std::thread::Builder::new()
                 .name("rss-peer".into())
                 .spawn_scoped(scope, move || {
-                    let result = Peer::new(server, port, pool, receiver).and_then(Peer::run);
+                    let result =
+                        Peer::new(server, port, pool, receiver, queues).and_then(Peer::run);
                     let report = result.unwrap_or_else(|error| fail_native_test(error));
                     finished.store(true, Ordering::Release);
                     report
@@ -569,7 +638,7 @@ fn multiqueue_app_tcp_echo() -> dpdk_net::Result<()> {
                 let events = events.clone();
                 let finished = finished.clone();
                 async move {
-                    serve_worker(ctx, &events)
+                    serve_worker(ctx, &events, queues)
                         .await
                         .unwrap_or_else(|error| fail_native_test(error));
                     while !finished.load(Ordering::Acquire) {
@@ -621,7 +690,21 @@ fn rss_validates_configuration_and_frames() {
         tcp.set_src_port(FLOWS[0].port);
         tcp.set_dst_port(SERVER_PORT);
     }
-    assert_eq!(rss.route(&bytes).unwrap(), (1, Some((50001, 0x2eae04dd))));
+    for queues in [2, 4] {
+        let rss = SoftwareRss::new((0..128).map(|index| index % queues).collect(), queues).unwrap();
+        for flow in FLOWS {
+            {
+                let mut ethernet = EthernetFrame::new_unchecked(&mut bytes[..]);
+                let mut ipv4 = Ipv4Packet::new_unchecked(ethernet.payload_mut());
+                let mut tcp = TcpPacket::new_unchecked(ipv4.payload_mut());
+                tcp.set_src_port(flow.port);
+            }
+            assert_eq!(
+                rss.route(&bytes).unwrap(),
+                (flow.queue(queues), Some((flow.port, flow.hash)))
+            );
+        }
+    }
     for (more, offset) in [(true, 0), (false, 8)] {
         {
             let mut ethernet = EthernetFrame::new_unchecked(&mut bytes[..]);

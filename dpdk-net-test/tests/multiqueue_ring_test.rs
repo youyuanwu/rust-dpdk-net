@@ -59,7 +59,7 @@ fn transfer_packets(port: &RingPort, queue: u16) -> Result<u32, String> {
 
 fn run_scenario() -> dpdk_net::Result<()> {
     let name = format!("mq_{}", std::process::id());
-    let _eal = init_eal(&name)?;
+    let _eal = init_eal(&name, QUEUES)?;
     let pool = Arc::new(MemPool::create(
         name.as_str(),
         &MemPoolConfig::new()

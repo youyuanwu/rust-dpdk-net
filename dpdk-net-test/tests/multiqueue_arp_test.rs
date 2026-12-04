@@ -354,7 +354,7 @@ fn mac_replacement(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
 fn multiqueue_arp_updates() -> dpdk_net::Result<()> {
     let _watchdog = Watchdog::new(Duration::from_secs(20))?;
     let name = format!("arp_{}", std::process::id());
-    let _eal = init_eal(&name)?;
+    let _eal = init_eal(&name, 2)?;
     let pool = Arc::new(MemPool::create(
         name.as_str(),
         &MemPoolConfig::new()

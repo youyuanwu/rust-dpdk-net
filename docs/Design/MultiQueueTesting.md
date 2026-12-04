@@ -2,13 +2,15 @@
 
 ## Status
 
-The ring-backed transport and two-queue application slices are implemented:
+The ring-backed transport, two-/four-queue application coverage, and ARP
+regressions are implemented:
 
 - [Transport tests](../../dpdk-net-test/tests/multiqueue_ring_test.rs) cover queue
   isolation, ownership, saturation, cleanup, and a software hash known-answer test.
 - [Application tests](../../dpdk-net-test/tests/multiqueue_app_test.rs) run
-  `DpdkApp` against a smoltcp peer with software steering, four fixed TCP flows,
-  two echo exchanges per connection, and cross-queue ARP learning.
+  `DpdkApp` against a smoltcp peer with software steering, eight fixed TCP flows,
+  two echo exchanges per connection, and cross-queue ARP learning. Two queues
+  remain the default; four queues are explicitly selected.
 - [ARP regression tests](../../dpdk-net-test/tests/multiqueue_arp_test.rs) verify
   MAC replacement before the old mapping expires, a real TCP echo using the new
   MAC, and same-MAC lifetime refresh with explicit smoltcp timestamps.
@@ -17,8 +19,8 @@ The ring-backed transport and two-queue application slices are implemented:
   [EAL setup](../../dpdk-net-test/src/eal.rs), and
   [the in-source watchdog](../../dpdk-net-test/src/watchdog.rs).
 
-Four-queue execution and the virtio gate below remain proposed. The fixture is
-not an RSS-capable PMD and requires no privileged host setup.
+The virtio gate below remains proposed. The fixture is not an RSS-capable PMD and
+requires no privileged host setup.
 
 The goal is to test application behavior under deterministic multi-queue packet
 delivery without requiring a physical NIC, root access, hugepages, or VMs.
@@ -32,9 +34,9 @@ A separate integration gate will validate actual RSS configuration through virti
   transfer distinct packets through two RX/TX queue pairs, verify lcore and queue
   isolation, preserve ownership on a full ring, and reclaim pending packets.
 - [Multi-queue application tests](../../dpdk-net-test/tests/multiqueue_app_test.rs)
-  verify fixed hash/queue assignments on every TCP packet, echo results from both
-  workers, malformed/unsupported frame rejection, and queue 1 resolving a peer
-  through ARP replies delivered only to queue 0.
+  verify fixed hash/queue assignments on every TCP packet, echo results from every
+  configured worker, malformed/unsupported frame rejection, and queue 1 or 3
+  resolving a peer through ARP replies delivered only to queue 0.
 - [Multi-queue ARP tests](../../dpdk-net-test/tests/multiqueue_arp_test.rs) drive
   the production devices and shared-cache injection synchronously across two
   queues. They isolate neighbor expiry from wall-clock waits, incoming IPv4
@@ -48,8 +50,8 @@ A separate integration gate will validate actual RSS configuration through virti
   but its [HTTP test](../../tests/e2e/playbooks/http_server_test.yml) currently
   passes `--hw-queues 1`.
 
-The remaining coverage gaps are four-queue execution and effective RSS
-configuration and distribution through a real RSS-capable PMD.
+The remaining coverage gap is effective RSS configuration and distribution
+through a real RSS-capable PMD.
 
 ## Two Different Contracts
 
@@ -110,15 +112,16 @@ introducing outbound client queue-affinity handling as a prerequisite.
 
 ### Execution Model
 
-- Select two enabled EAL lcores initially, including the main lcore. Each is an
-  application worker with one RX/TX queue, as in production.
+- Select two enabled EAL lcores by default, or four for the optional application
+  scenario, including the main lcore. Each is an application worker with one
+  RX/TX queue, as in production.
 - Run the peer and fabric on a separate controller OS thread, outside the enabled
   application lcore set. Otherwise `DpdkApp` would count the controller as another
   worker and request another queue.
 - Keep each reactor and its sockets on their owning thread; do not move `!Send`
   connection state between workers.
 - The controller is the sole producer of server RX rings and sole consumer of
-  server TX rings in the proposed fabric. The first-slice fixture uses DPDK's
+  server TX rings in the fabric. The shared fixture uses DPDK's
   default MP/MC synchronization so shared Rust handles do not rely on an
   unenforced SP/SC precondition.
 - Use DPDK-supported non-EAL-thread ring and mempool operations on the controller;
@@ -184,23 +187,30 @@ queue/lcore ID, verified request flow identity and round, and completion through
 thread-safe test channels. The fabric independently checks wire tuples against
 the fixed flow/hash/queue fixtures. Do not share socket state between workers.
 
-The application test runs its first connection on queue 1, before queue 0 handles
-any TCP flow. All ARP packets go to queue 0. The report requires an ARP request
-from queue 1, a peer ARP reply delivered to queue 0, and successful queue 1 echoes.
+The application test runs its first connection on queue 1 with two queues, or
+queue 3 with four, before queue 0 handles any TCP flow. All ARP packets go to
+queue 0. The report requires an ARP request from that initial nonzero queue, a
+peer ARP reply delivered to queue 0, and successful echoes on the initiating
+queue. It also requires a distinct lcore and completion event for every queue.
+
+The eight flow fixtures specify independently calculated hashes and their
+four-queue assignments, with two connections per queue. The two-queue RETA folds
+those queue IDs modulo two, giving four connections per queue. Neither mode
+derives expected assignments from the classifier being tested.
 
 ## Initial Test Cases
 
-TCP echo, flow affinity, initial shared ARP learning, MAC replacement, and same-MAC
-refresh below are implemented. Four-queue execution remains a follow-up.
+TCP echo, flow affinity, initial shared ARP learning, MAC replacement, same-MAC
+refresh, and optional four-queue execution below are implemented.
 
 | Case | Required assertions |
 |------|---------------------|
 | Two-queue TCP echo | Both queues accept at least one predetermined flow; every payload is echoed correctly; reported worker queue matches the expected queue |
 | Flow affinity | Repeated packets and exchanges on each connection stay on its expected RX queue |
-| Shared ARP | An ARP reply delivered only to queue 0 enables a connection assigned to queue 1 to complete |
+| Shared ARP | An ARP reply delivered only to queue 0 enables a connection assigned to queue 1 (two-queue mode) or queue 3 (four-queue mode) to complete |
 | ARP MAC replacement | A changed MAC learned only on queue 0 propagates to another worker before its old entry expires; subsequent output uses the new destination MAC |
 | Same-MAC ARP refresh | An unchanged mapping learned again on queue 0 extends another queue's neighbor lifetime beyond its original expiry, without incidental learning |
-| Four-queue extension | The same assertions hold with four queues when four eligible CPUs are available |
+| Four-queue extension | All four workers serve their expected flows and complete; queue 3 resolves ARP through queue 0; insufficient CPU affinity is an explicit prerequisite failure |
 
 Choose fixed tuples that cover every queue. Record independently checked expected
 hashes or queue assignments for those fixtures, so the classifier is not its own
@@ -286,7 +296,11 @@ For ordinary development and CI:
 
 The required multi-queue CI job must provide at least two eligible CPUs. An
 unsupported local environment should receive a visible prerequisite diagnostic;
-four-queue execution can remain an explicitly selected extension.
+four-queue execution is explicitly selected with `DPDK_NET_TEST_QUEUES=4`.
+The application scenario accepts only 2 or 4 and defaults to 2 when the variable
+is absent. Requesting four queues with fewer than four eligible CPUs fails before
+EAL initialization rather than skipping or falling back. The ring-transport and
+controlled-time ARP binaries continue to use two queues.
 
 Define mbuf ownership at each transfer: successful enqueue transfers ownership;
 failed enqueue leaves ownership with the caller. Bound retries, diagnose queue
@@ -364,9 +378,17 @@ particular physical NIC. Physical NIC runs remain an optional compatibility gate
      --test multiqueue_arp_test -- --test-threads=1
    ```
 
-2. Add the optional four-queue scenario using the same fixture, not a second
-   harness.
-3. Extend the existing VM E2E job for effective RSS configuration and steering.
+2. The optional four-queue application scenario reuses the same fixture. Run it
+   in a separate invocation, because EAL cannot be reinitialized in-process:
+
+   ```sh
+   DPDK_NET_TEST_QUEUES=4 cargo test --locked --jobs 2 -p dpdk-net-test \
+     --test multiqueue_app_test -- --test-threads=1
+   ```
+
+   It has also been verified on noncontiguous CPUs and with insufficient CPU
+   affinity to check the prerequisite diagnostic.
+3. Next, extend the existing VM E2E job for effective RSS configuration and steering.
 
 Do not expand the first stage into outbound source-port steering, NIC benchmarking,
 or a custom PMD. Outbound client affinity can later use a separately declared
