@@ -12,7 +12,7 @@ This document describes the local VM-based testing framework using Terraform and
 - Cloud-init for minimal VM setup (SSH user, hugepages, network)
 - Helper scripts (`start-vm.sh`, `destroy-vm.sh`, `ssh-vm.sh`)
 - Ansible integration with `--local` flag for `run_tests.sh`
-- GitHub Actions E2E job (software emulation with `--no-kvm`)
+- GitHub Actions E2E job (KVM acceleration, with availability and VM domain checks)
 
 **VM Defaults:**
 - Memory: 4GB per VM
@@ -27,7 +27,7 @@ cd tests/infra-local
 # Start VMs (auto-approve)
 ./scripts/start-vm.sh -y
 
-# Start VMs without KVM (software emulation, for CI)
+# Start VMs without KVM (software emulation on hosts without KVM)
 ./scripts/start-vm.sh --no-kvm -y
 
 # SSH to VMs (waits for VM to be ready)

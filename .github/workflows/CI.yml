@@ -2,6 +2,8 @@ name: build
 
 on:
   push:
+    branches:
+      - main
   pull_request:
   schedule:
     - cron: '0 */12 * * *'
@@ -133,19 +135,37 @@ jobs:
         # Verify access
         virsh list --all
 
+    - name: Check KVM support
+      run: |
+        if [[ ! -c /dev/kvm ]]; then
+          echo "::error::KVM is required for E2E, but /dev/kvm is unavailable"
+          exit 1
+        fi
+        virsh domcapabilities --virttype kvm > /dev/null
+      env:
+        LIBVIRT_DEFAULT_URI: "qemu:///system"
+
     - name: Generate SSH key
       run: |
         ssh-keygen -t rsa -b 4096 -f ~/.ssh/id_rsa -N ""
 
-    - name: Start local VMs (no-kvm)
+    - name: Start local VMs (KVM)
       run: |
-        ./tests/infra-local/scripts/start-vm.sh --no-kvm -y --no-color
+        ./tests/infra-local/scripts/start-vm.sh -y --no-color
+        for vm in dpdk-vm1 dpdk-vm2; do
+          kvm_type=$(virsh dumpxml "$vm" --xpath "/domain[@type='kvm']/@type")
+          if [[ -z "$kvm_type" ]]; then
+            echo "::error::$vm is not using KVM acceleration"
+            exit 1
+          fi
+          echo "$vm is using KVM acceleration"
+        done
       env:
         LIBVIRT_DEFAULT_URI: "qemu:///system"
 
     - name: Wait for DHCP leases
       run: |
-        echo "Waiting for VMs to get DHCP leases (this may take a while without KVM)..."
+        echo "Waiting for VMs to get DHCP leases..."
         for i in {1..120}; do
           VM1_IP=$(virsh net-dhcp-leases default 2>/dev/null | grep "dpdk-vm1" | awk '{print $5}' | cut -d'/' -f1)
           VM2_IP=$(virsh net-dhcp-leases default 2>/dev/null | grep "dpdk-vm2" | awk '{print $5}' | cut -d'/' -f1)
