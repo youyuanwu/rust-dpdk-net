@@ -9,7 +9,10 @@ Terraform configuration for provisioning QEMU/KVM virtual machines for DPDK test
 - **DPDK network** (10.0.1.0/24) - Isolated network for DPDK virtio PMD
 - **Hugepages** pre-configured for DPDK
 - **Cloud-init** for automatic SSH key configuration
-- **KVM acceleration** with fallback to software emulation
+- **KVM acceleration** by default, with opt-in software emulation
+
+The GitHub Actions E2E job requires `/dev/kvm` and libvirt KVM support, then
+verifies both VMs use KVM. It fails rather than falling back to software emulation.
 
 ## Prerequisites
 
