@@ -9,14 +9,16 @@ The ring-backed transport and two-queue application slices are implemented:
 - [Application tests](../../dpdk-net-test/tests/multiqueue_app_test.rs) run
   `DpdkApp` against a smoltcp peer with software steering, four fixed TCP flows,
   two echo exchanges per connection, and cross-queue ARP learning.
+- [ARP regression tests](../../dpdk-net-test/tests/multiqueue_arp_test.rs) verify
+  MAC replacement before the old mapping expires, a real TCP echo using the new
+  MAC, and same-MAC lifetime refresh with explicit smoltcp timestamps.
 - Shared support lives in the test crate's source modules:
   [ring fixtures](../../dpdk-net-test/src/ring.rs),
   [EAL setup](../../dpdk-net-test/src/eal.rs), and
   [the in-source watchdog](../../dpdk-net-test/src/watchdog.rs).
 
-MAC replacement, same-MAC lifetime refresh, four-queue execution, and the virtio
-gate below remain proposed. The fixture is not an RSS-capable PMD and requires no
-privileged host setup.
+Four-queue execution and the virtio gate below remain proposed. The fixture is
+not an RSS-capable PMD and requires no privileged host setup.
 
 The goal is to test application behavior under deterministic multi-queue packet
 delivery without requiring a physical NIC, root access, hugepages, or VMs.
@@ -33,6 +35,10 @@ A separate integration gate will validate actual RSS configuration through virti
   verify fixed hash/queue assignments on every TCP packet, echo results from both
   workers, malformed/unsupported frame rejection, and queue 1 resolving a peer
   through ARP replies delivered only to queue 0.
+- [Multi-queue ARP tests](../../dpdk-net-test/tests/multiqueue_arp_test.rs) drive
+  the production devices and shared-cache injection synchronously across two
+  queues. They isolate neighbor expiry from wall-clock waits, incoming IPv4
+  traffic, and incidental ARP learning.
 - [Application echo](../../dpdk-net-test/tests/app_echo_test.rs) and
   [TCP async echo](../../dpdk-net-test/tests/tcp_echo_async_test.rs) use
   `net_ring0` with one enabled lcore.
@@ -42,8 +48,8 @@ A separate integration gate will validate actual RSS configuration through virti
   but its [HTTP test](../../tests/e2e/playbooks/http_server_test.yml) currently
   passes `--hw-queues 1`.
 
-The remaining coverage gaps are ARP refresh/replacement, four-queue execution,
-and effective RSS configuration and distribution through a real RSS-capable PMD.
+The remaining coverage gaps are four-queue execution and effective RSS
+configuration and distribution through a real RSS-capable PMD.
 
 ## Two Different Contracts
 
@@ -184,8 +190,8 @@ from queue 1, a peer ARP reply delivered to queue 0, and successful queue 1 echo
 
 ## Initial Test Cases
 
-TCP echo, flow affinity, and initial shared ARP learning below are implemented.
-MAC replacement, same-MAC refresh, and four-queue execution are follow-ups.
+TCP echo, flow affinity, initial shared ARP learning, MAC replacement, and same-MAC
+refresh below are implemented. Four-queue execution remains a follow-up.
 
 | Case | Required assertions |
 |------|---------------------|
@@ -239,6 +245,18 @@ shared-cache updates that could trigger reinjection of the same entry. Do not le
 the peer answer a discovery request and turn a failed refresh into a passing
 exchange. The case must fail if unchanged mappings stop advancing the shared-cache
 version, even when MAC replacement still works.
+
+The implemented expiry test also checks an unrefreshed entry at 61 seconds as a
+negative control, then verifies that the refreshed entry expires at 91 seconds.
+The MAC replacement case inspects queue 1's first SYN before handing it to the
+real smoltcp peer, so later traffic cannot mask use of the old MAC. It then
+completes a TCP echo and graceful closure using the new mapping. Neither scenario
+writes directly to the shared cache or the consumer's neighbor cache.
+
+Both regression paths were verified by temporarily disabling the corresponding
+production cache-version update: missing same-MAC refresh produces ARP instead
+of TCP at 61 seconds, and missing replacement propagation sends to the old MAC.
+Those temporary mutations were removed; no production behavior change is needed.
 
 ## Isolation, Failure Handling, and Cleanup
 
@@ -336,16 +354,18 @@ particular physical NIC. Physical NIC runs remain an optional compatibility gate
 
 ## Delivery Order
 
-1. Ring-backed two-queue transport, deterministic steering, and `DpdkApp`
-   TCP/shared-ARP coverage are implemented. Run both binaries with:
+1. Ring-backed two-queue transport, deterministic steering, `DpdkApp`
+   TCP/shared-ARP coverage, MAC replacement, and same-MAC refresh are implemented.
+   Run the three binaries with:
 
    ```sh
    cargo test --locked --jobs 2 -p dpdk-net-test \
-     --test multiqueue_ring_test --test multiqueue_app_test -- --test-threads=1
+     --test multiqueue_ring_test --test multiqueue_app_test \
+     --test multiqueue_arp_test -- --test-threads=1
    ```
 
-2. Add MAC replacement, controlled-time same-MAC refresh coverage, and the optional
-   four-queue scenario using the same fixture, not a second harness.
+2. Add the optional four-queue scenario using the same fixture, not a second
+   harness.
 3. Extend the existing VM E2E job for effective RSS configuration and steering.
 
 Do not expand the first stage into outbound source-port steering, NIC benchmarking,
