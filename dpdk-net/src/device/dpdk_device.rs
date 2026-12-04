@@ -1,14 +1,14 @@
 use arrayvec::ArrayVec;
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use crate::api::rte::mbuf::Mbuf;
 use crate::api::rte::pktmbuf::MemPool;
 use crate::api::rte::queue::{RxQueue, TxQueue};
 
-use super::arp_cache::{SharedArpCache, parse_arp_reply};
+use super::arp::ARP_FRAME_SIZE;
+use super::{ArpFanout, ArpStats};
 
 /// Default headroom reserved at the front of each mbuf (matches RTE_PKTMBUF_HEADROOM)
 pub const DEFAULT_MBUF_HEADROOM: usize = 128;
@@ -20,7 +20,12 @@ pub const DEFAULT_MBUF_DATA_ROOM_SIZE: usize = 2048 + DEFAULT_MBUF_HEADROOM;
 const MAX_PACKET_OVERHEAD: usize = 14 + 20 + 60;
 
 pub struct DpdkRxToken {
-    mbuf: Mbuf,
+    packet: ReceivedPacket,
+}
+
+enum ReceivedPacket {
+    Network(Mbuf),
+    Arp([u8; ARP_FRAME_SIZE]),
 }
 
 impl phy::RxToken for DpdkRxToken {
@@ -28,8 +33,10 @@ impl phy::RxToken for DpdkRxToken {
     where
         F: FnOnce(&[u8]) -> R,
     {
-        // Smoltcp reads the received packet data (immutable reference)
-        f(self.mbuf.data())
+        match self.packet {
+            ReceivedPacket::Network(mbuf) => f(mbuf.data()),
+            ReceivedPacket::Arp(bytes) => f(&bytes),
+        }
     }
 }
 
@@ -43,16 +50,8 @@ pub struct DpdkDevice {
     mtu: usize,
     #[allow(dead_code)] // Validated in constructor, stored for debugging/future use
     mbuf_capacity: usize,
-    /// Queue ID (0 = producer for shared ARP cache)
-    queue_id: u16,
-    /// Shared ARP cache for multi-queue setups (optional)
-    shared_arp_cache: Option<SharedArpCache>,
-    /// Our MAC address (for building ARP injection packets)
-    our_mac: Option<[u8; 6]>,
-    /// Our IP address (for building ARP injection packets)  
-    our_ip: Option<Ipv4Addr>,
-    /// Last seen cache version (skip injection if unchanged)
-    last_cache_version: usize,
+    arp_fanout: Option<ArpFanout>,
+    prefer_arp: bool,
 }
 
 impl DpdkDevice {
@@ -90,113 +89,38 @@ impl DpdkDevice {
             tx_batch: ArrayVec::new(),
             mtu,
             mbuf_capacity,
-            queue_id: 0,
-            shared_arp_cache: None,
-            our_mac: None,
-            our_ip: None,
-            last_cache_version: 0,
+            arp_fanout: None,
+            prefer_arp: true,
         }
     }
 
-    /// Configure shared ARP cache for multi-queue support.
+    /// Attach this RX queue's ARP endpoint before constructing its interface.
     ///
-    /// # Arguments
-    /// * `queue_id` - This queue's ID (queue 0 is the ARP producer)
-    /// * `cache` - Shared ARP cache
-    /// * `our_mac` - Our interface MAC address
-    /// * `our_ip` - Our interface IP address
-    ///
-    /// Queue 0 will update the cache when it receives ARP replies.
-    /// Other queues will check the cache and inject ARP packets into smoltcp.
-    pub fn with_shared_arp_cache(
-        mut self,
-        queue_id: u16,
-        cache: SharedArpCache,
-        our_mac: [u8; 6],
-        our_ip: Ipv4Addr,
-    ) -> Self {
-        self.queue_id = queue_id;
-        self.shared_arp_cache = Some(cache);
-        self.our_mac = Some(our_mac);
-        self.our_ip = Some(our_ip);
-        self
+    /// Participating devices must share the same MAC/IP identity.
+    pub fn with_arp_fanout(mut self, fanout: ArpFanout) -> crate::Result<Self> {
+        if self.arp_fanout.is_some() {
+            return Err("An ARP endpoint is already attached to this device".into());
+        }
+        if fanout.queue_id() != self.rxq.queue_id() {
+            return Err("ARP endpoint does not match the device RX queue".into());
+        }
+        self.arp_fanout = Some(fanout);
+        Ok(self)
+    }
+
+    pub fn arp_stats(&self) -> Option<ArpStats> {
+        self.arp_fanout.as_ref().map(ArpFanout::stats)
     }
 
     fn poll_rx(&mut self) {
-        // First flush any pending TX packets
-        self.flush_tx();
-
         // Poll from network only when rx_batch is empty (drain-then-refill pattern).
         // This minimizes DPDK API calls and improves cache locality.
         if self.rx_batch.is_empty() {
             self.rxq.rx(&mut self.rx_batch);
 
-            // If we have a shared ARP cache, process received packets
-            if let Some(ref cache) = self.shared_arp_cache {
-                // Queue 0: scan for ARP replies and update shared cache
-                if self.queue_id == 0 {
-                    for mbuf in &self.rx_batch {
-                        if let Some((ip, mac)) = parse_arp_reply(mbuf.data()) {
-                            cache.insert(ip, mac);
-                        }
-                    }
-                }
-            }
+            // pop() must preserve wire order, especially for successive MAC updates.
+            self.rx_batch.reverse();
         }
-    }
-
-    /// Check shared ARP cache and inject any new entries into our rx path.
-    ///
-    /// This allows other queues to learn MACs that queue 0 discovered.
-    /// Optimization: use version counter to detect any changes (including updates).
-    /// Queue 0 skips injection - it receives ARP replies directly from network.
-    ///
-    /// Called from receive() after poll_rx to ensure injected packets get
-    /// high priority processing (pushed to back, popped first with FIFO).
-    #[inline(always)]
-    fn inject_from_shared_cache(&mut self) {
-        use super::arp_cache::build_arp_reply_for_injection;
-
-        // Queue 0 receives ARP replies directly, no injection needed
-        if self.queue_id == 0 {
-            return;
-        }
-
-        let (Some(cache), Some(our_mac), Some(our_ip)) =
-            (&self.shared_arp_cache, self.our_mac, self.our_ip)
-        else {
-            return;
-        };
-
-        // Fast path: skip if cache version unchanged
-        // Version increments on any insert/update, so this catches MAC refreshes too
-        let current_version = cache.version();
-        if current_version == self.last_cache_version {
-            return;
-        }
-
-        // Load the current cache snapshot (lock-free)
-        let cache_snapshot = cache.snapshot();
-
-        // Inject all entries (we only get here when there are new/updated ones)
-        // Re-injecting already-known entries is harmless - smoltcp deduplicates
-        for (&ip, &mac) in cache_snapshot.iter() {
-            let arp_packet = build_arp_reply_for_injection(our_mac, our_ip, mac, ip);
-
-            if self.rx_batch.len() < self.rx_batch.capacity()
-                && let Some(mut mbuf) = self.mempool.try_alloc()
-                && mbuf.copy_from_slice(&arp_packet)
-            {
-                self.rx_batch.push(mbuf);
-            } else {
-                // Injection failed (batch full, alloc failed, or copy failed).
-                // Return without updating cache version so we retry next iteration.
-                tracing::warn!("Failed to inject ARP entry for {}, will retry", ip);
-                return;
-            }
-        }
-
-        self.last_cache_version = current_version;
     }
 
     /// Flush pending TX packets to the hardware.
@@ -246,23 +170,37 @@ impl Device for DpdkDevice {
         Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        self.flush_tx();
+        if self.tx_batch.is_full() {
+            return None;
+        }
         self.poll_rx();
 
-        // Inject ARP entries after poll_rx (which may have reversed the batch).
-        // This ensures injected ARPs are at the back, processed first by pop() = high priority.
-        // Critical for queue 1+ to resolve gateway MAC quickly for SYN-ACKs.
-        self.inject_from_shared_cache();
-
-        if let Some(mbuf) = self.rx_batch.pop() {
-            let rx_token = DpdkRxToken { mbuf };
-            let tx_token = DpdkTxTokenWithPool {
-                mempool: &self.mempool,
-                tx_batch: &mut self.tx_batch,
-            };
-            Some((rx_token, tx_token))
+        let copied = if self.prefer_arp {
+            self.arp_fanout.as_mut().and_then(ArpFanout::receive)
         } else {
             None
-        }
+        };
+        let packet = if let Some(reply) = copied {
+            self.prefer_arp = false;
+            ReceivedPacket::Arp(reply)
+        } else if let Some(mbuf) = self.rx_batch.pop() {
+            self.prefer_arp = true;
+            if let Some(fanout) = &mut self.arp_fanout {
+                fanout.forward(mbuf.data());
+            }
+            ReceivedPacket::Network(mbuf)
+        } else {
+            self.prefer_arp = false;
+            ReceivedPacket::Arp(self.arp_fanout.as_mut()?.receive()?)
+        };
+        Some((
+            DpdkRxToken { packet },
+            DpdkTxTokenWithPool {
+                mempool: &self.mempool,
+                tx_batch: &mut self.tx_batch,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {

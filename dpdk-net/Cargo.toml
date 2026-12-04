@@ -16,4 +16,4 @@ nix = { workspace = true, features = ["sched"] }
 futures-io.workspace = true
 dpdk-net-sys.workspace = true
 tracing.workspace = true
-arc-swap.workspace = true
+rtrb.workspace = true
