@@ -28,7 +28,13 @@ Each hardware queue is processed by a single thread. There is no work-stealing b
 
 ### Queue 0 Dependency for ARP
 
-Only queue 0 receives and processes ARP replies (since ARP is not matched by TCP RSS rules). Other queues depend on the `SharedArpCache` injection mechanism, which may have slight staleness before entries propagate.
+Wire ARP must reach queue 0; this is a deployment contract, not a universal RSS
+guarantee. Other queues receive bounded copies of actual replies through
+`ArpFanout` and keep independent smoltcp neighbor lifetimes. A full inbox drops
+the newest copy with a counter and warning; recovery requires a later reply or
+normal ARP discovery. Queue zero must keep polling, and there is no automatic
+producer replacement. Unexpected wire ARP on another queue is reported and
+processed locally, not redistributed. See [Internals](Internals.md).
 
 ### No Connection Migration
 

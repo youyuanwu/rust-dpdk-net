@@ -13,7 +13,9 @@ regressions are implemented:
   remain the default; four queues are explicitly selected.
 - [ARP regression tests](../../dpdk-net-test/tests/multiqueue_arp_test.rs) verify
   MAC replacement before the old mapping expires, a real TCP echo using the new
-  MAC, and same-MAC lifetime refresh with explicit smoltcp timestamps.
+  MAC, and same-MAC lifetime refresh with explicit smoltcp timestamps. They also
+  cover unrelated-reply expiry, rejection of original invalid frames, bounded
+  saturation/recovery, network-RX fairness, and reply order within a burst.
 - Shared support lives in the test crate's source modules:
   [ring fixtures](../../dpdk-net-test/src/ring.rs),
   [EAL setup](../../dpdk-net-test/src/eal.rs), and
@@ -38,7 +40,7 @@ A separate integration gate will validate actual RSS configuration through virti
   configured worker, malformed/unsupported frame rejection, and queue 1 or 3
   resolving a peer through ARP replies delivered only to queue 0.
 - [Multi-queue ARP tests](../../dpdk-net-test/tests/multiqueue_arp_test.rs) drive
-  the production devices and shared-cache injection synchronously across two
+  the production devices and bounded ARP-reply transport synchronously across two
   queues. They isolate neighbor expiry from wall-clock waits, incoming IPv4
   traffic, and incidental ARP learning.
 - [Application echo](../../dpdk-net-test/tests/app_echo_test.rs) and
@@ -47,8 +49,8 @@ A separate integration gate will validate actual RSS configuration through virti
 - [UDP async tests](../../dpdk-net-test/tests/udp_async_test.rs) exercise a
   single-queue virtual device. Multiple sockets are not multiple RX queues.
 - [Local VM infrastructure](../../tests/infra-local/README.md) already exists,
-  but its [HTTP test](../../tests/e2e/playbooks/http_server_test.yml) currently
-  passes `--hw-queues 1`.
+  and its [HTTP test](../../tests/e2e/playbooks/http_server_test.yml) uses
+  `--hw-queues 2` with in-QEMU RSS as a smoke test.
 
 The remaining coverage gap is effective RSS configuration and distribution
 through a real RSS-capable PMD.
@@ -231,15 +233,15 @@ served by a different queue.
 
 Checking the destination MAC immediately after an unchanged ARP reply is not
 sufficient: the worker may still have its original neighbor entry. Normal incoming
-IPv4 traffic can also refresh smoltcp's neighbor expiry and mask a missing shared
-cache refresh.
+IPv4 traffic can also refresh smoltcp's neighbor expiry and mask a missing
+forwarded ARP refresh.
 
 Use the same ring/device fixture with a focused `DpdkDevice` and
 `smoltcp::Interface` test driven by explicit poll timestamps. Do not add a clock
 configuration API to the production reactor or wait for a real-time expiry.
 
 1. Deliver the peer's ARP reply only to queue 0 at time `t0`, then poll queue 1
-   to learn the mapping through shared-cache injection.
+   to learn the mapping through the copied wire reply.
 2. Deliver an identical reply only to queue 0 at `t1`, before the original
    neighbor entry expires. Poll queue 1 so the refresh must propagate.
 3. Advance queue 1 past the original expiry but remain before the refreshed
@@ -251,22 +253,25 @@ configuration API to the production reactor or wait for a real-time expiry.
 
 Between initial learning and the probe, allow only the controlled refresh and its
 injection. Exclude other incoming IPv4 traffic, ARP requests/replies, and unrelated
-shared-cache updates that could trigger reinjection of the same entry. Do not let
+neighbor updates that could refresh the same entry. Do not let
 the peer answer a discovery request and turn a failed refresh into a passing
-exchange. The case must fail if unchanged mappings stop advancing the shared-cache
-version, even when MAC replacement still works.
+exchange. The case must fail if identical replies stop reaching the consumer,
+even when MAC replacement still works.
 
 The implemented expiry test also checks an unrefreshed entry at 61 seconds as a
 negative control, then verifies that the refreshed entry expires at 91 seconds.
 The MAC replacement case inspects queue 1's first SYN before handing it to the
 real smoltcp peer, so later traffic cannot mask use of the old MAC. It then
 completes a TCP echo and graceful closure using the new mapping. Neither scenario
-writes directly to the shared cache or the consumer's neighbor cache.
+writes directly to a consumer's neighbor cache.
 
-Both regression paths were verified by temporarily disabling the corresponding
-production cache-version update: missing same-MAC refresh produces ARP instead
-of TCP at 61 seconds, and missing replacement propagation sends to the old MAC.
-Those temporary mutations were removed; no production behavior change is needed.
+An unrelated peer's reply at 61 seconds must not revive the original peer's
+expired mapping. Replies with another destination MAC, another target IP, or
+malformed ARP headers must not become accepted mappings after transport.
+Saturation pauses a consumer while queue zero receives more replies than the
+inbox can hold, then verifies counted loss, network-packet progress, and recovery
+on a fresh reply. Ordered replies in one RX burst must leave both stacks using
+the newest wire mapping.
 
 ## Isolation, Failure Handling, and Cleanup
 
@@ -408,7 +413,8 @@ bidirectional steering model; the initial server-side harness does not validate 
 - [DpdkApp design](App.md)
 - [Current application runner](../../dpdk-net-util/src/app.rs)
 - [Ethernet configuration and RSS helpers](../../dpdk-net/src/api/rte/eth.rs)
-- [Shared ARP implementation](../../dpdk-net/src/device/dpdk_device.rs)
+- [ARP reply transport](../../dpdk-net/src/device/arp.rs)
+- [Device integration](../../dpdk-net/src/device/dpdk_device.rs)
 - [DPDK 23.11 ring PMD documentation](https://doc.dpdk.org/guides-23.11/nics/pcap_ring.html)
 - [DPDK 23.11 ring PMD source](https://github.com/DPDK/dpdk/blob/v23.11/drivers/net/ring/rte_eth_ring.c)
 - [DPDK Toeplitz hash library](https://doc.dpdk.org/guides-23.11/prog_guide/toeplitz_hash_lib.html)

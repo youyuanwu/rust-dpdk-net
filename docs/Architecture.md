@@ -35,7 +35,7 @@ This document describes the architecture of the `dpdk-net` crate, a Rust library
 ┌─────────────────────────────────────────────────────────────────────┐
 │                    DPDK Device Adapter Layer                        │
 │         DpdkDevice (implements smoltcp::phy::Device)        │
-│                   SharedArpCache (multi-queue)                      │
+│                   ArpFanout (multi-queue replies)                    │
 └─────────────────────────────────────────────────────────────────────┘
                                    │
                                    ▼
@@ -100,7 +100,7 @@ The main library providing safe Rust abstractions over DPDK and smoltcp integrat
 | File | Purpose |
 |------|---------|
 | [dpdk_device.rs](../dpdk-net/src/tcp/dpdk_device.rs) | `DpdkDevice` - smoltcp `Device` trait implementation |
-| [arp_cache.rs](../dpdk-net/src/tcp/arp_cache.rs) | `SharedArpCache` - Lock-free SPMC ARP cache for multi-queue |
+| [arp.rs](../dpdk-net/src/device/arp.rs) | `ArpFanout` - Bounded actual-reply distribution from queue zero |
 | [async_net/mod.rs](../dpdk-net/src/tcp/async_net/mod.rs) | `Reactor` - Async polling loop driving smoltcp |
 | [async_net/socket.rs](../dpdk-net/src/tcp/async_net/socket.rs) | `TcpStream`, `TcpListener` - Async TCP sockets with `futures_io::AsyncRead`/`AsyncWrite` |
 
@@ -148,7 +148,7 @@ pub struct DpdkDevice {
     mempool: Arc<MemPool>,     // Shared packet buffer pool
     rx_batch: ArrayVec<Mbuf, 64>,  // Buffered received packets
     tx_batch: ArrayVec<Mbuf, 64>,  // Buffered packets to transmit
-    shared_arp_cache: Option<SharedArpCache>,  // Multi-queue ARP sharing
+    arp_fanout: Option<ArpFanout>,  // Bounded multi-queue reply transport
     // ...
 }
 ```
@@ -394,47 +394,20 @@ Each worker thread is pinned to a specific CPU core for optimal performance:
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-### Shared ARP Cache Problem
+### Cross-Queue ARP Discovery
 
 **Problem:** Each queue has an independent smoltcp interface with its own ARP cache. ARP replies (not matched by TCP RSS) typically all go to queue 0. Other queues never learn the gateway MAC.
 
-**Solution:** `SharedArpCache` with SPMC (Single Producer, Multi Consumer) pattern:
+**Solution:** `ArpFanout` provides one bounded SPSC inbox per nonzero worker.
+Queue zero copies actual Ethernet/IPv4 ARP replies into those inboxes and still
+delivers the original packet locally. Each recipient uses ordinary smoltcp
+validation and neighbor expiry; there is no persistent shared mapping database.
 
-```
-┌─────────────┐          ┌─────────────────────────┐
-│   Queue 0   │─────────►│    SharedArpCache       │
-│  (Producer) │  insert  │  (lock-free arc-swap)   │
-└─────────────┘          └───────────┬─────────────┘
-                                     │ load
-        ┌────────────────────────────┼────────────────────────────┐
-        ▼                            ▼                            ▼
-┌──────────────┐            ┌──────────────┐            ┌──────────────┐
-│   Queue 1    │            │   Queue 2    │            │   Queue N    │
-│  (Consumer)  │            │  (Consumer)  │            │  (Consumer)  │
-│ inject ARP   │            │ inject ARP   │            │ inject ARP   │
-└──────────────┘            └──────────────┘            └──────────────┘
-```
-
-**Version Counter:** The cache uses a version counter (not length) to detect changes.
-This ensures consumers re-inject when a MAC is updated for an existing IP (e.g., when
-smoltcp's neighbor cache expires and a fresh ARP reply arrives with the same gateway IP).
-
-```rust
-// Queue 0: Scans packets for ARP replies, updates cache
-if self.queue_id == 0 {
-    for mbuf in &self.rx_batch {
-        if let Some((ip, mac)) = parse_arp_reply(mbuf.data()) {
-            cache.insert(ip, mac);
-        }
-    }
-}
-
-// Other queues: Inject cached entries as fake ARP replies
-for (&ip, &mac) in cache.snapshot().iter() {
-    let arp_packet = build_arp_reply_for_injection(our_mac, our_ip, mac, ip);
-    self.rx_batch.push(mbuf_with_arp_packet);
-}
-```
+Copies are inline 42-byte frames, with at most 64 pending per recipient. Full
+inboxes drop only the newest destination copy, increment an overflow counter,
+and emit rate-limited warnings. Other queues keep running; later normal ARP
+discovery can recover. Copied and network ingress alternate when both are ready.
+See [Internals](Internals.md) for placement, lifetime, and overload contracts.
 
 ---
 

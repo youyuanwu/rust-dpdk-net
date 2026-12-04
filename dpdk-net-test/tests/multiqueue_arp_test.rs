@@ -1,20 +1,20 @@
-//! Shared ARP propagation through real DpdkDevice queues with controlled time.
+//! ARP reply distribution through real DpdkDevice queues with controlled time.
 
 use dpdk_net::api::rte::eth::EthDev;
 use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
 use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
-use dpdk_net::device::{DpdkDevice, SharedArpCache};
+use dpdk_net::device::{ARP_INBOX_CAPACITY, ArpFanout, DpdkDevice};
 use dpdk_net_test::eal::init_eal;
 use dpdk_net_test::ring::{Packet, RingPort};
 use dpdk_net_test::watchdog::Watchdog;
 use smoltcp::iface::{Config, Interface, PollIngressSingleResult, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, RxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress,
     IpCidr, IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
 };
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,17 +100,13 @@ impl ArpQueues {
     fn new(name: &str, pool: &Arc<MemPool>) -> dpdk_net::Result<Self> {
         let mut port = RingPort::new(name, 2, 64, pool, Some(pool))?;
         port.start(pool)?;
-        let cache = SharedArpCache::new();
-        let queues = std::array::from_fn(|queue| {
-            let queue = u16::try_from(queue).expect("Fixture has two queues");
-            let device = device(&port, queue, pool).with_shared_arp_cache(
-                queue,
-                cache.clone(),
-                LOCAL_MAC.0,
-                Ipv4Addr::from(LOCAL_IP.octets()),
-            );
-            Endpoint::new(device, LOCAL_IP, LOCAL_MAC)
-        });
+        let mut endpoints = ArpFanout::new(&[0, 1])?.into_iter();
+        let mut endpoint = |queue| -> dpdk_net::Result<Endpoint> {
+            let device = device(&port, queue, pool)
+                .with_arp_fanout(endpoints.next().ok_or("Missing ARP endpoint")?)?;
+            Ok(Endpoint::new(device, LOCAL_IP, LOCAL_MAC))
+        };
+        let queues = [endpoint(0)?, endpoint(1)?];
         Ok(Self { queues, port })
     }
 
@@ -120,21 +116,17 @@ impl ArpQueues {
         mac: EthernetAddress,
         millis: i64,
     ) -> dpdk_net::Result<()> {
-        let reply = ArpRepr::EthernetIpv4 {
-            operation: ArpOperation::Reply,
-            source_hardware_addr: mac,
-            source_protocol_addr: PEER_IP,
-            target_hardware_addr: LOCAL_MAC,
-            target_protocol_addr: LOCAL_IP,
-        };
-        let mut bytes = vec![0; 14 + reply.buffer_len()];
-        let mut ethernet = EthernetFrame::new_unchecked(&mut bytes[..]);
-        ethernet.set_src_addr(mac);
-        ethernet.set_dst_addr(LOCAL_MAC);
-        ethernet.set_ethertype(EthernetProtocol::Arp);
-        reply.emit(&mut ArpPacket::new_unchecked(ethernet.payload_mut()));
+        self.deliver_reply(pool, &arp_reply(PEER_IP, mac, LOCAL_IP, LOCAL_MAC), millis)
+    }
+
+    fn deliver_reply(
+        &mut self,
+        pool: &Arc<MemPool>,
+        bytes: &[u8],
+        millis: i64,
+    ) -> dpdk_net::Result<()> {
         self.port.rx[0]
-            .enqueue(Packet::new(pool, &bytes)?)
+            .enqueue(Packet::new(pool, bytes)?)
             .map_err(|_| "Queue 0 is full while delivering an ARP reply")?;
         assert!(self.port.rx[1].is_empty(), "No wire ARP may reach queue 1");
         self.queues[0].poll(millis);
@@ -166,6 +158,28 @@ impl ArpQueues {
             "Unexpected wire traffic could mask neighbor-cache behavior"
         );
     }
+}
+
+fn arp_reply(
+    peer_ip: Ipv4Address,
+    peer_mac: EthernetAddress,
+    target_ip: Ipv4Address,
+    target_mac: EthernetAddress,
+) -> [u8; 42] {
+    let mut bytes = [0; 42];
+    let mut ethernet = EthernetFrame::new_unchecked(&mut bytes[..]);
+    ethernet.set_src_addr(peer_mac);
+    ethernet.set_dst_addr(target_mac);
+    ethernet.set_ethertype(EthernetProtocol::Arp);
+    ArpRepr::EthernetIpv4 {
+        operation: ArpOperation::Reply,
+        source_hardware_addr: peer_mac,
+        source_protocol_addr: peer_ip,
+        target_hardware_addr: target_mac,
+        target_protocol_addr: target_ip,
+    }
+    .emit(&mut ArpPacket::new_unchecked(ethernet.payload_mut()));
+    bytes
 }
 
 fn assert_syn(bytes: &[u8], mac: EthernetAddress) -> dpdk_net::Result<()> {
@@ -214,6 +228,114 @@ fn same_mac_refresh(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
     assert_syn(&queues.probe(61_000)?, OLD_MAC)?;
     // Sending a SYN does not itself refresh the neighbor's lifetime.
     assert_discovery(&queues.probe(91_000)?)?;
+    Ok(())
+}
+
+fn unrelated_reply_does_not_revive_expired_neighbor(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    let mut queues = ArpQueues::new("arp_unrelated", pool)?;
+    queues.learn(pool, OLD_MAC, 0)?;
+    queues.deliver_reply(
+        pool,
+        &arp_reply(Ipv4Address::new(10, 78, 0, 3), NEW_MAC, LOCAL_IP, LOCAL_MAC),
+        61_000,
+    )?;
+    assert_discovery(&queues.probe(61_000)?)?;
+    Ok(())
+}
+
+fn rejected_originals_cannot_become_accepted_copies(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    let mut malformed = arp_reply(PEER_IP, OLD_MAC, LOCAL_IP, LOCAL_MAC);
+    malformed[18] = 5;
+    for (name, reply) in [
+        (
+            "arp_bad_target",
+            arp_reply(PEER_IP, OLD_MAC, Ipv4Address::new(10, 78, 0, 99), LOCAL_MAC),
+        ),
+        (
+            "arp_bad_dest",
+            arp_reply(PEER_IP, OLD_MAC, LOCAL_IP, NEW_MAC),
+        ),
+        ("arp_bad_header", malformed),
+    ] {
+        let mut queues = ArpQueues::new(name, pool)?;
+        queues.deliver_reply(pool, &reply, 0)?;
+        assert_discovery(&queues.probe(1_000)?)?;
+    }
+    Ok(())
+}
+
+fn saturation_keeps_network_rx_moving(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    let mut queues = ArpQueues::new("arp_saturate", pool)?;
+    let available = pool.avail_count();
+    for index in 0..=ARP_INBOX_CAPACITY {
+        queues.port.rx[0]
+            .enqueue(Packet::new(
+                pool,
+                &arp_reply(
+                    Ipv4Address::new(10, 78, 0, u8::try_from(index + 10)?),
+                    OLD_MAC,
+                    LOCAL_IP,
+                    LOCAL_MAC,
+                ),
+            )?)
+            .map_err(|_| "Queue zero rejected a saturation reply")?;
+        queues.queues[0].poll(0);
+    }
+    assert_eq!(queues.queues[0].device.arp_stats().unwrap().overflow, 1);
+    assert_eq!(
+        pool.avail_count(),
+        available,
+        "Queued copies must not retain or allocate mbufs"
+    );
+    let mut marker = [0; 42];
+    marker[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+    queues.port.rx[1]
+        .enqueue(Packet::new(pool, &marker)?)
+        .map_err(|_| "Queue one rejected the network progress marker")?;
+    let mut network_position = None;
+    let mut received = 0;
+    for index in 0..=ARP_INBOX_CAPACITY {
+        let (rx, _tx) = queues.queues[1]
+            .device
+            .receive(Instant::from_millis(0))
+            .ok_or("RX stopped before draining the copied replies and network marker")?;
+        rx.consume(|bytes| {
+            if bytes == marker {
+                assert!(network_position.replace(index).is_none());
+            }
+        });
+        received += 1;
+    }
+    assert_eq!(received, ARP_INBOX_CAPACITY + 1);
+    assert!(
+        network_position.is_some_and(|index| index <= 1),
+        "Copied ARP must alternate with pending network traffic"
+    );
+    assert!(
+        queues.queues[1]
+            .device
+            .receive(Instant::from_millis(0))
+            .is_none()
+    );
+    assert_eq!(pool.avail_count(), available);
+    queues.learn(pool, NEW_MAC, 1_000)?;
+    assert_syn(&queues.probe(1_001)?, NEW_MAC)?;
+    Ok(())
+}
+
+fn replies_in_one_burst_keep_wire_order(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    let mut queues = ArpQueues::new("arp_ordered", pool)?;
+    for mac in [OLD_MAC, NEW_MAC] {
+        queues.port.rx[0]
+            .enqueue(Packet::new(
+                pool,
+                &arp_reply(PEER_IP, mac, LOCAL_IP, LOCAL_MAC),
+            )?)
+            .map_err(|_| "Queue zero rejected an ordered reply")?;
+    }
+    queues.queues[0].poll(0);
+    queues.queues[1].poll(0);
+    assert_syn(&queues.probe(1_000)?, NEW_MAC)?;
     Ok(())
 }
 
@@ -374,6 +496,12 @@ fn multiqueue_arp_updates() -> dpdk_net::Result<()> {
     assert_eq!(EthDev::count_avail(), ports_before);
     same_mac_refresh(&pool)?;
     assert_eq!(pool.avail_count(), available, "ARP refresh leaked mbufs");
+    assert_eq!(EthDev::count_avail(), ports_before);
+    unrelated_reply_does_not_revive_expired_neighbor(&pool)?;
+    rejected_originals_cannot_become_accepted_copies(&pool)?;
+    saturation_keeps_network_rx_moving(&pool)?;
+    replies_in_one_burst_keep_wire_order(&pool)?;
+    assert_eq!(pool.avail_count(), available, "ARP transport leaked mbufs");
     assert_eq!(EthDev::count_avail(), ports_before);
     Ok(())
 }

@@ -91,7 +91,7 @@ pub struct CrossQueueForwarder {
 
 **Improvements:**
 - Test IPv6 with RSS distribution
-- Verify NDP (Neighbor Discovery Protocol) works with `SharedArpCache` equivalent
+- Design and verify an IPv6 neighbor-discovery counterpart to `ArpFanout`
 - Add IPv6 address configuration to `DpdkApp`
 
 ---

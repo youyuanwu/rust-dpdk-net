@@ -6,7 +6,7 @@ use dpdk_net::api::rte::eth::{EthConf, EthDev, EthDevBuilder, RxQueueConf, TxQue
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
 use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
-use dpdk_net::device::{DpdkDevice, SharedArpCache};
+use dpdk_net::device::{ArpFanout, DpdkDevice};
 use dpdk_net::runtime::Reactor;
 
 use smoltcp::iface::{Config, Interface};
@@ -15,7 +15,6 @@ use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 
 use std::cell::Cell;
 use std::future::Future;
-use std::net::Ipv4Addr;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -217,12 +216,16 @@ impl DpdkApp {
             "Ethernet device configured"
         );
 
-        // Create shared ARP cache for multi-queue setups
-        let shared_arp_cache = if num_queues > 1 {
-            info!("Multi-queue mode: using shared ARP cache");
-            Some(SharedArpCache::new())
+        let arp_endpoints = if num_queues > 1 {
+            info!("Multi-queue mode: distributing ARP replies from queue zero");
+            let queue_ids: Vec<_> = (0..num_queues as u16).collect();
+            ArpFanout::new(&queue_ids)
+                .expect("Failed to create ARP fan-out")
+                .into_iter()
+                .map(Some)
+                .collect()
         } else {
-            None
+            vec![None]
         };
 
         // Wrap server in Arc for sharing
@@ -231,15 +234,16 @@ impl DpdkApp {
         // Launch on worker lcores (all except main)
         let _main_lcore = Lcore::main();
         let mut main_queue_id = 0u16;
+        let mut main_arp_endpoint = None;
 
-        for (queue_id, lcore) in lcores.iter().enumerate() {
+        for ((queue_id, lcore), arp_endpoint) in lcores.iter().enumerate().zip(arp_endpoints) {
             if lcore.is_main() {
                 main_queue_id = queue_id as u16;
+                main_arp_endpoint = arp_endpoint;
                 continue; // Run on main thread after launching workers
             }
 
             let mempool = mempool.clone();
-            let shared_arp_cache = shared_arp_cache.clone();
             let server = server.clone();
             let queue_id = queue_id as u16;
             let port_id = self.port_id;
@@ -253,7 +257,7 @@ impl DpdkApp {
                         mac_addr,
                         ip_addr,
                         gateway,
-                        shared_arp_cache,
+                        arp_endpoint,
                         server,
                     );
                     0
@@ -269,7 +273,7 @@ impl DpdkApp {
             mac_addr,
             ip_addr,
             gateway,
-            shared_arp_cache,
+            main_arp_endpoint,
             server,
         );
 
@@ -295,7 +299,7 @@ impl DpdkApp {
         mac_addr: EthernetAddress,
         ip_addr: Ipv4Address,
         gateway: Ipv4Address,
-        shared_arp_cache: Option<SharedArpCache>,
+        arp_endpoint: Option<ArpFanout>,
         server: Arc<F>,
     ) where
         F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
@@ -315,18 +319,10 @@ impl DpdkApp {
         let mbuf_capacity = DEFAULT_MBUF_DATA_ROOM_SIZE as usize - DEFAULT_MBUF_HEADROOM;
         let mut device = DpdkDevice::new(rxq, txq, mempool, DEFAULT_MTU, mbuf_capacity);
 
-        // Configure shared ARP cache if multi-queue
-        if let Some(cache) = shared_arp_cache {
-            let octets = ip_addr.octets();
-            device = device.with_shared_arp_cache(
-                queue_id,
-                cache,
-                mac_addr.0,
-                Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]),
-            );
-            if queue_id == 0 {
-                debug!("Queue 0: ARP cache producer");
-            }
+        if let Some(endpoint) = arp_endpoint {
+            device = device
+                .with_arp_fanout(endpoint)
+                .expect("Failed to attach ARP endpoint");
         }
 
         // Configure smoltcp interface

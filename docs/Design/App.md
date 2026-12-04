@@ -51,6 +51,14 @@ DpdkApp::new()
 
 `run()` blocks until all worker closures return. After all workers exit, the EthDev is stopped and closed.
 
+## Multi-Queue ARP
+
+`DpdkApp` creates one `ArpFanout` endpoint per queue. Queue zero forwards bounded
+copies of received ARP replies; each worker retains its own smoltcp neighbor
+cache and expiry rules. A full inbox drops only the newest copy with reporting,
+not the worker group. Keep queue zero's callback/reactor alive while other
+workers need new neighbor discovery. See [Internals](../Internals.md).
+
 ## Testing with Virtual Devices
 
 | vdev | Use Case | External Tools? |
