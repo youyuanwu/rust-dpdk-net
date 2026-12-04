@@ -48,6 +48,7 @@
 //! }
 //! ```
 
+mod port_allocator;
 mod reactor;
 
 pub use reactor::{Reactor, ReactorHandle, ReactorInner};

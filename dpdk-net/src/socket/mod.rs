@@ -14,11 +14,12 @@
 mod tcp;
 mod udp;
 
-pub use tcp::{AcceptFuture, TcpListener, TcpStream, WaitConnectedFuture};
+pub use tcp::{
+    AcceptFuture, ConnectError, ListenError, TcpListener, TcpStream, WaitConnectedFuture,
+};
 pub use udp::{UdpRecvFuture, UdpSendFuture, UdpSocket};
 
 // Re-export smoltcp error types for convenience
-pub use smoltcp::socket::tcp::{ConnectError, ListenError};
 pub use smoltcp::socket::udp::{
     BindError as UdpBindError, RecvError as UdpRecvError, SendError as UdpSendError, UdpMetadata,
 };

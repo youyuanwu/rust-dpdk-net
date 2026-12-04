@@ -5,6 +5,8 @@
 
 use crate::device::DpdkDevice;
 
+use super::port_allocator::TcpPortAllocator;
+
 use smoltcp::iface::{Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::Device;
 use smoltcp::time::Instant;
@@ -54,12 +56,64 @@ pub struct ReactorInner<D: Device> {
     pub device: D,
     pub iface: Interface,
     pub sockets: SocketSet<'static>,
-    /// Orphaned sockets that are in graceful close but no longer owned by a TcpStream.
-    /// These will be cleaned up once they reach Closed or TimeWait state.
+    /// Search cursor only; port ownership comes from this reactor's socket set.
+    tcp_port_allocator: TcpPortAllocator,
+    /// Dropped TCP sockets awaiting close, TIME_WAIT expiry, or reset dispatch.
     pub(crate) orphaned_closing: Vec<SocketHandle>,
 }
 
 impl<D: Device> ReactorInner<D> {
+    /// Retained tuples own their ports even in Closed (pending RST) or TIME_WAIT.
+    /// Closed accepted sockets keep stale listen metadata, so only Listen state
+    /// may reserve a port without a connection tuple.
+    fn tcp_ports(sockets: &SocketSet<'_>) -> impl Iterator<Item = u16> {
+        sockets.iter().filter_map(|(_, socket)| {
+            let smoltcp::socket::Socket::Tcp(socket) = socket else {
+                return None;
+            };
+            match socket.local_endpoint() {
+                Some(endpoint) => Some(endpoint.port),
+                None if socket.state() == smoltcp::socket::tcp::State::Listen => {
+                    Some(socket.listen_endpoint().port)
+                }
+                None => None,
+            }
+        })
+    }
+
+    pub(crate) fn tcp_port_in_use(&self, port: u16) -> bool {
+        Self::tcp_ports(&self.sockets).any(|used| used == port)
+    }
+
+    pub(crate) fn allocate_tcp_port(&mut self) -> Option<u16> {
+        self.tcp_port_allocator
+            .allocate(Self::tcp_ports(&self.sockets))
+    }
+
+    /// Keep graceful close and TIME_WAIT running after the stream is dropped.
+    /// Other live streams are aborted, then retained until smoltcp releases their tuple.
+    pub(crate) fn retire_tcp_socket(&mut self, handle: SocketHandle) {
+        use smoltcp::socket::tcp::{Socket, State};
+
+        let socket = self.sockets.get_mut::<Socket>(handle);
+        if socket.state() == State::Closed && socket.local_endpoint().is_none() {
+            self.sockets.remove(handle);
+            return;
+        }
+        if !matches!(
+            socket.state(),
+            State::Closed
+                | State::TimeWait
+                | State::FinWait1
+                | State::FinWait2
+                | State::Closing
+                | State::LastAck
+        ) {
+            socket.abort();
+        }
+        self.orphaned_closing.push(handle);
+    }
+
     /// Process one incoming packet (bounded work).
     ///
     /// Returns whether a packet was processed and whether socket state changed.
@@ -84,21 +138,18 @@ impl<D: Device> ReactorInner<D> {
         iface.poll_egress(timestamp, device, sockets);
     }
 
-    /// Clean up orphaned sockets that have completed their graceful close.
-    ///
-    /// Sockets in TimeWait or Closed state can be safely removed.
+    /// Reclaim only sockets whose close or reset has released the connection tuple.
     fn cleanup_orphaned(&mut self) {
         use smoltcp::socket::tcp::State;
 
         self.orphaned_closing.retain(|&handle| {
             let socket = self.sockets.get::<smoltcp::socket::tcp::Socket>(handle);
-            match socket.state() {
-                State::Closed | State::TimeWait => {
-                    // Socket is fully closed, remove it
-                    self.sockets.remove(handle);
-                    false // Remove from orphan list
-                }
-                _ => true, // Keep in orphan list, still closing
+            // Closed can still have an RST pending; TIME_WAIT still owns its tuple.
+            if socket.state() == State::Closed && socket.local_endpoint().is_none() {
+                self.sockets.remove(handle);
+                false
+            } else {
+                true
             }
         });
     }
@@ -120,6 +171,7 @@ impl Reactor<DpdkDevice> {
                 device,
                 iface,
                 sockets: SocketSet::new(vec![]),
+                tcp_port_allocator: TcpPortAllocator::new(),
                 orphaned_closing: Vec::new(),
             })),
         }
@@ -227,7 +279,7 @@ impl Reactor<DpdkDevice> {
                 inner.poll_egress(timestamp);
             }
 
-            // Clean up orphaned closing sockets that have completed their handshake
+            // Egress may release reset tuples or expire TIME_WAIT; blocked sends remain owned.
             {
                 let mut inner = self.inner.borrow_mut();
                 inner.cleanup_orphaned();
@@ -253,5 +305,259 @@ impl ReactorHandle {
     pub fn ip_addr(&self) -> Option<smoltcp::wire::IpAddress> {
         let inner = self.inner.borrow();
         inner.iface.ip_addrs().first().map(|cidr| cidr.address())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::iface::Config;
+    use smoltcp::phy::{DeviceCapabilities, Loopback, Medium, RxToken};
+    use smoltcp::socket::tcp::{self, State};
+    use smoltcp::wire::{
+        EthernetAddress, EthernetFrame, IpAddress, IpCidr, Ipv4Address, Ipv4Packet, TcpPacket,
+    };
+
+    const LOCAL_PORT: u16 = 49152;
+    const SERVER_PORT: u16 = 8080;
+
+    struct TestDevice {
+        inner: Loopback,
+        blocked: bool,
+    }
+
+    impl Device for TestDevice {
+        type RxToken<'a> = <Loopback as Device>::RxToken<'a>;
+        type TxToken<'a> = <Loopback as Device>::TxToken<'a>;
+
+        fn receive(
+            &mut self,
+            timestamp: Instant,
+        ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            if self.blocked {
+                None
+            } else {
+                self.inner.receive(timestamp)
+            }
+        }
+
+        fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>> {
+            if self.blocked {
+                None
+            } else {
+                self.inner.transmit(timestamp)
+            }
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    struct TestNetwork {
+        inner: ReactorInner<TestDevice>,
+        client: SocketHandle,
+        server: SocketHandle,
+        millis: i64,
+    }
+
+    impl TestNetwork {
+        fn new() -> Self {
+            let mut device = TestDevice {
+                inner: Loopback::new(Medium::Ethernet),
+                blocked: false,
+            };
+            let mut iface = Interface::new(
+                Config::new(EthernetAddress([2, 0, 0, 0, 0, 1]).into()),
+                &mut device,
+                Instant::from_millis(0),
+            );
+            let ip = IpAddress::Ipv4(Ipv4Address::new(192, 0, 2, 1));
+            iface.update_ip_addrs(|addresses| {
+                addresses.push(IpCidr::new(ip, 24)).unwrap();
+            });
+            let socket = || {
+                let mut socket = tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0; 64]),
+                    tcp::SocketBuffer::new(vec![0; 64]),
+                );
+                socket.set_ack_delay(None);
+                socket
+            };
+            let mut server = socket();
+            server.listen(SERVER_PORT).unwrap();
+            let mut client = socket();
+            client
+                .connect(iface.context(), (ip, SERVER_PORT), LOCAL_PORT)
+                .unwrap();
+            let mut sockets = SocketSet::new(vec![]);
+            let client = sockets.add(client);
+            let server = sockets.add(server);
+            let mut network = Self {
+                inner: ReactorInner {
+                    device,
+                    iface,
+                    sockets,
+                    tcp_port_allocator: TcpPortAllocator::new(),
+                    orphaned_closing: vec![],
+                },
+                client,
+                server,
+                millis: 0,
+            };
+            for _ in 0..100 {
+                network.tick(1);
+                if network.state(client) == State::Established
+                    && network.state(server) == State::Established
+                {
+                    return network;
+                }
+            }
+            panic!("TCP fixture handshake did not finish");
+        }
+
+        fn state(&self, handle: SocketHandle) -> State {
+            self.inner.sockets.get::<tcp::Socket>(handle).state()
+        }
+
+        fn tick(&mut self, millis: i64) {
+            self.millis += millis;
+            let now = Instant::from_millis(self.millis);
+            for _ in 0..DEFAULT_INGRESS_BATCH_SIZE {
+                if matches!(
+                    self.inner.poll_ingress_single(now),
+                    PollIngressSingleResult::None
+                ) {
+                    break;
+                }
+            }
+            self.inner.poll_egress(now);
+            self.inner.cleanup_orphaned();
+        }
+    }
+
+    #[test]
+    fn closed_accepted_sockets_do_not_reserve_listener_ports() {
+        for reset in [true, false] {
+            let mut network = TestNetwork::new();
+            assert!(network.inner.tcp_port_in_use(SERVER_PORT));
+            let client = network.inner.sockets.get_mut::<tcp::Socket>(network.client);
+            if reset {
+                client.abort();
+            } else {
+                client.close();
+                for _ in 0..100 {
+                    network.tick(1);
+                    if network.state(network.server) == State::CloseWait {
+                        break;
+                    }
+                }
+                assert_eq!(network.state(network.server), State::CloseWait);
+                network
+                    .inner
+                    .sockets
+                    .get_mut::<tcp::Socket>(network.server)
+                    .close();
+            }
+            for _ in 0..100 {
+                network.tick(1);
+                if network.state(network.server) == State::Closed {
+                    break;
+                }
+            }
+            let server = network.inner.sockets.get::<tcp::Socket>(network.server);
+            assert_eq!(server.state(), State::Closed);
+            assert!(server.local_endpoint().is_none());
+            assert_eq!(network.inner.sockets.iter().count(), 2);
+            assert!(!network.inner.tcp_port_in_use(SERVER_PORT));
+        }
+    }
+
+    #[test]
+    fn dropped_sockets_reserve_ports_until_time_wait_expires() {
+        for drop_before_time_wait in [false, true] {
+            let mut network = TestNetwork::new();
+            network
+                .inner
+                .sockets
+                .get_mut::<tcp::Socket>(network.client)
+                .close();
+            if drop_before_time_wait {
+                network.inner.retire_tcp_socket(network.client);
+            }
+            for _ in 0..100 {
+                network.tick(1);
+                if network.state(network.client) == State::FinWait2 {
+                    break;
+                }
+            }
+            assert_eq!(network.state(network.client), State::FinWait2);
+            assert_eq!(network.state(network.server), State::CloseWait);
+            network
+                .inner
+                .sockets
+                .get_mut::<tcp::Socket>(network.server)
+                .close();
+            for _ in 0..100 {
+                network.tick(1);
+                assert!(network.inner.tcp_port_in_use(LOCAL_PORT));
+                if network.state(network.client) == State::TimeWait {
+                    break;
+                }
+            }
+            assert_eq!(network.state(network.client), State::TimeWait);
+            if !drop_before_time_wait {
+                network.inner.retire_tcp_socket(network.client);
+            }
+            assert!(network.inner.tcp_port_in_use(LOCAL_PORT));
+            network.tick(9_999);
+            assert!(network.inner.tcp_port_in_use(LOCAL_PORT));
+            assert_eq!(network.state(network.client), State::TimeWait);
+            network.tick(1);
+            assert!(!network.inner.tcp_port_in_use(LOCAL_PORT));
+            assert!(network.inner.orphaned_closing.is_empty());
+            assert_eq!(network.inner.sockets.iter().count(), 1);
+        }
+    }
+
+    #[test]
+    fn dropped_sockets_keep_pending_resets_across_tx_backpressure() {
+        for explicitly_aborted in [false, true] {
+            let mut network = TestNetwork::new();
+            if explicitly_aborted {
+                network
+                    .inner
+                    .sockets
+                    .get_mut::<tcp::Socket>(network.client)
+                    .abort();
+            }
+            network.inner.device.blocked = true;
+            network.inner.retire_tcp_socket(network.client);
+            for _ in 0..3 {
+                network.tick(1);
+                assert!(network.inner.tcp_port_in_use(LOCAL_PORT));
+                assert_eq!(network.state(network.client), State::Closed);
+                assert_eq!(network.inner.orphaned_closing, [network.client]);
+            }
+            network.inner.device.blocked = false;
+            network.tick(1);
+            assert!(!network.inner.tcp_port_in_use(LOCAL_PORT));
+            assert!(network.inner.orphaned_closing.is_empty());
+            assert_eq!(network.inner.sockets.iter().count(), 1);
+            let (reset, _) = network
+                .inner
+                .device
+                .inner
+                .receive(Instant::from_millis(network.millis))
+                .expect("Reset was not handed to the device");
+            reset.consume(|bytes| {
+                let ethernet = EthernetFrame::new_checked(bytes).unwrap();
+                let ipv4 = Ipv4Packet::new_checked(ethernet.payload()).unwrap();
+                let tcp = TcpPacket::new_checked(ipv4.payload()).unwrap();
+                assert!(tcp.rst());
+                assert_eq!(tcp.src_port(), LOCAL_PORT);
+                assert_eq!(tcp.dst_port(), SERVER_PORT);
+            });
+        }
     }
 }

@@ -40,6 +40,13 @@ processed locally, not redistributed. See [Internals](Internals.md).
 
 Packets that arrive on the wrong queue (due to RSS hash collisions or asymmetric routing) cannot be migrated to the correct queue. The packet is processed by the receiving queue's smoltcp instance, which may not have the connection state.
 
+### Multi-Queue TCP Active Opens
+
+TCP active opens on multi-queue or ARP-sharing reactors return
+`ConnectError::Unsupported`. Single-queue connects and multi-queue listeners
+remain supported. Cross-worker port ownership and reverse-flow RSS steering
+are pending: [#46](https://github.com/youyuanwu/rust-dpdk-net/issues/46).
+
 ### Continuous Polling Overhead
 
 DPDK is poll-based, not interrupt-driven. CPU cores running the reactor are always at 100% utilization even when idle. There is no power-saving mode or interrupt coalescing.
@@ -106,7 +113,3 @@ The bridge relays data through `tokio::sync::mpsc` channels, adding one memcpy p
 ### No Zero-Copy
 
 Data is copied between `Bytes` buffers and DPDK mbufs. True zero-copy would require exposing mbuf lifetimes across threads, conflicting with DPDK's per-thread mempool caching.
-
-### Sequential Ephemeral Ports
-
-The bridge worker uses a simple sequential allocator (49152–65535) without reuse tracking. Under heavy churn, port exhaustion is possible.

@@ -10,10 +10,10 @@ pub enum BridgeError {
     ConnectionFailed,
     /// IO error from the underlying stream.
     Io(io::Error),
-    /// TCP connect error from smoltcp.
-    Connect(smoltcp::socket::tcp::ConnectError),
-    /// TCP listen error from smoltcp.
-    Listen(smoltcp::socket::tcp::ListenError),
+    /// TCP connect error from the reactor.
+    Connect(dpdk_net::socket::ConnectError),
+    /// TCP listen error from the reactor.
+    Listen(dpdk_net::socket::ListenError),
     /// UDP bind error from smoltcp.
     UdpBind(smoltcp::socket::udp::BindError),
 }
@@ -49,14 +49,14 @@ impl From<io::Error> for BridgeError {
     }
 }
 
-impl From<smoltcp::socket::tcp::ConnectError> for BridgeError {
-    fn from(e: smoltcp::socket::tcp::ConnectError) -> Self {
+impl From<dpdk_net::socket::ConnectError> for BridgeError {
+    fn from(e: dpdk_net::socket::ConnectError) -> Self {
         BridgeError::Connect(e)
     }
 }
 
-impl From<smoltcp::socket::tcp::ListenError> for BridgeError {
-    fn from(e: smoltcp::socket::tcp::ListenError) -> Self {
+impl From<dpdk_net::socket::ListenError> for BridgeError {
+    fn from(e: dpdk_net::socket::ListenError) -> Self {
         BridgeError::Listen(e)
     }
 }
@@ -77,9 +77,7 @@ impl From<BridgeError> for io::Error {
             BridgeError::ConnectionFailed => {
                 io::Error::new(io::ErrorKind::ConnectionRefused, "TCP connection failed")
             }
-            BridgeError::Connect(e) => {
-                io::Error::new(io::ErrorKind::ConnectionRefused, e.to_string())
-            }
+            BridgeError::Connect(e) => e.into(),
             BridgeError::Listen(e) => io::Error::new(io::ErrorKind::AddrInUse, e.to_string()),
             BridgeError::UdpBind(e) => io::Error::new(io::ErrorKind::AddrInUse, e.to_string()),
         }
