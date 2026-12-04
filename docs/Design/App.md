@@ -58,6 +58,10 @@ DpdkApp::new()
 | `net_ring` + nodeaction | Integration tests (loopback) | No |
 | `net_tap` | External/benchmark testing | Yes (`curl`, `wrk`) |
 
+`net_ring` supports multiple queues but does not implement RSS hashing or RETA
+configuration. See [Multi-Queue and RSS Testing](MultiQueueTesting.md) for the
+proposed ring-backed packet-path tests and separate virtio RSS validation gate.
+
 ```bash
 # net_ring loopback (two ports sharing a ring)
 --vdev=net_ring0,nodeaction=CREATE --vdev=net_ring1,nodeaction=ATTACH

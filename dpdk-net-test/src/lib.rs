@@ -1,7 +1,10 @@
 pub mod app;
+pub mod eal;
 pub mod eth_dev_config;
 pub mod manual;
+pub mod ring;
 pub mod udp;
+pub mod watchdog;
 
 pub mod dpdk_test;
 

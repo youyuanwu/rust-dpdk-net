@@ -55,8 +55,13 @@ fn generate_bindings(cflags: &[String]) {
         .allowlist_function("rte_eal_process_type")
         .allowlist_function("rte_pktmbuf_free_bulk")
         .allowlist_function("rte_mempool_avail_count") // this can be removed
+        .allowlist_function("rte_ring_create")
+        .allowlist_function("rte_ring_free")
+        .allowlist_function("rte_eth_from_rings")
+        .allowlist_function("rte_vdev_uninit")
         .allowlist_function("rte_eth_dev_info_get")
         .allowlist_function("rte_eth_dev_count_avail")
+        .allowlist_function("rte_eth_dev_get_name_by_port")
         .allowlist_function("rte_eth_macaddr_get")
         .allowlist_function("rte_eth_stats_get")
         .allowlist_function("rte_eth_dev_socket_id")
@@ -108,6 +113,7 @@ fn generate_bindings(cflags: &[String]) {
         .allowlist_var("RTE_MBUF_DEFAULT_DATAROOM")
         .allowlist_var("RTE_PKTMBUF_HEADROOM")
         .allowlist_var("RTE_ETHDEV_QUEUE_STAT_CNTRS")
+        .allowlist_var("RTE_ETH_NAME_MAX_LEN")
         // RSS hash type constants (from wrapper.h static consts)
         .allowlist_var("RUST_RTE_ETH_RSS_.*")
         .header("include/wrapper.h");

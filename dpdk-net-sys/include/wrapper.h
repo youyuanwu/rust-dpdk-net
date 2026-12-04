@@ -3,11 +3,14 @@
 
 #define _GNU_SOURCE
 #include <rte_config.h>
+#include <rte_bus_vdev.h>
 #include <rte_eal.h>
+#include <rte_eth_ring.h>
 #include <rte_ethdev.h>
 #include <rte_mbuf.h>
 #include <rte_lcore.h>
 #include <rte_launch.h>
+#include <rte_thash.h>
 
 // Wrapper functions for accessing rte_errno (per-lcore macro)
 int rust_get_rte_errno(void);
@@ -35,6 +38,14 @@ uint16_t rust_eth_rx_burst(uint16_t port_id, uint16_t queue_id,
                            struct rte_mbuf **rx_pkts, uint16_t nb_pkts);
 uint16_t rust_eth_tx_burst(uint16_t port_id, uint16_t queue_id,
                            struct rte_mbuf **tx_pkts, uint16_t nb_pkts);
+
+unsigned rust_ring_enqueue_burst(struct rte_ring *ring, void *const *objects,
+                                 unsigned count, unsigned *free_space);
+unsigned rust_ring_dequeue_burst(struct rte_ring *ring, void **objects,
+                                 unsigned count, unsigned *available);
+unsigned rust_ring_count(const struct rte_ring *ring);
+uint32_t rust_softrss(uint32_t *input_tuple, uint32_t input_len,
+                     const uint8_t *rss_key);
 
 // Lcore wrapper functions (for inline functions)
 unsigned rust_rte_lcore_id(void);

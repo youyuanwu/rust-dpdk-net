@@ -80,6 +80,25 @@ uint16_t rust_eth_tx_burst(uint16_t port_id, uint16_t queue_id,
     return rte_eth_tx_burst(port_id, queue_id, tx_pkts, nb_pkts);
 }
 
+unsigned rust_ring_enqueue_burst(struct rte_ring *ring, void *const *objects,
+                                 unsigned count, unsigned *free_space) {
+    return rte_ring_enqueue_burst(ring, objects, count, free_space);
+}
+
+unsigned rust_ring_dequeue_burst(struct rte_ring *ring, void **objects,
+                                 unsigned count, unsigned *available) {
+    return rte_ring_dequeue_burst(ring, objects, count, available);
+}
+
+unsigned rust_ring_count(const struct rte_ring *ring) {
+    return rte_ring_count(ring);
+}
+
+uint32_t rust_softrss(uint32_t *input_tuple, uint32_t input_len,
+                     const uint8_t *rss_key) {
+    return rte_softrss(input_tuple, input_len, rss_key);
+}
+
 // Lcore wrapper implementations
 unsigned rust_rte_lcore_id(void) {
     return rte_lcore_id();
