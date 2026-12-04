@@ -3,6 +3,7 @@ use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 use std::sync::Arc;
 
+use crate::api::rte::eth::EthDev;
 use crate::api::rte::mbuf::Mbuf;
 use crate::api::rte::pktmbuf::MemPool;
 use crate::api::rte::queue::{RxQueue, TxQueue};
@@ -110,6 +111,14 @@ impl DpdkDevice {
 
     pub fn arp_stats(&self) -> Option<ArpStats> {
         self.arp_fanout.as_ref().map(ArpFanout::stats)
+    }
+
+    pub(crate) fn supports_active_open(&self) -> crate::api::Result<bool> {
+        if self.arp_fanout.is_some() {
+            return Ok(false);
+        }
+        let info = EthDev::new(self.rxq.port_id()).info()?;
+        Ok(info.nb_rx_queues == 1)
     }
 
     fn poll_rx(&mut self) {

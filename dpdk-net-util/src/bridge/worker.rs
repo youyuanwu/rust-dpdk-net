@@ -99,48 +99,20 @@ impl BridgeWorkers {
     }
 }
 
-/// Simple per-worker ephemeral port allocator.
-///
-/// Tracks in-use ports within the IANA ephemeral range (49152–65535).
-struct EphemeralPorts {
-    next: u16,
-}
-
-impl EphemeralPorts {
-    fn new() -> Self {
-        Self { next: 49152 }
-    }
-
-    fn allocate(&mut self) -> u16 {
-        let port = self.next;
-        // Wrap around within the ephemeral range
-        self.next = if self.next == 65535 {
-            49152
-        } else {
-            self.next + 1
-        };
-        port
-    }
-}
-
 /// Main bridge worker loop. Spawned as a `spawn_local` task on each lcore.
 async fn bridge_worker(reactor: ReactorHandle, mut cmd_rx: mpsc::Receiver<BridgeCommand>) {
-    let mut ports = EphemeralPorts::new();
-
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             BridgeCommand::Connect {
                 remote_addr,
                 remote_port,
-                reply_tx,
+                mut reply_tx,
             } => {
-                let local_port = ports.allocate();
-
                 let stream = match TcpStream::connect(
                     &reactor,
                     remote_addr,
                     remote_port,
-                    local_port,
+                    0,
                     RX_BUF_SIZE,
                     TX_BUF_SIZE,
                 ) {
@@ -151,7 +123,12 @@ async fn bridge_worker(reactor: ReactorHandle, mut cmd_rx: mpsc::Receiver<Bridge
                     }
                 };
 
-                if stream.wait_connected().await.is_err() {
+                let connected = tokio::select! {
+                    biased;
+                    _ = reply_tx.closed() => continue,
+                    result = stream.wait_connected() => result,
+                };
+                if connected.is_err() {
                     let _ = reply_tx.send(Err(BridgeError::ConnectionFailed));
                     continue;
                 }
@@ -228,7 +205,12 @@ async fn accept_loop(
     accept_tx: mpsc::Sender<Result<BridgeTcpStream, BridgeError>>,
 ) {
     loop {
-        let stream = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = accept_tx.closed() => break,
+            result = listener.accept() => result,
+        };
+        let stream = match accepted {
             Ok(s) => s,
             Err(e) => {
                 let _ = accept_tx.send(Err(e.into())).await;

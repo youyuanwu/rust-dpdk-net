@@ -4,7 +4,7 @@ use std::fmt;
 #[derive(Debug)]
 pub enum Error {
     /// TCP connection failed.
-    Connect(smoltcp::socket::tcp::ConnectError),
+    Connect(dpdk_net::socket::ConnectError),
     /// The TCP connection was refused or timed out.
     ConnectionFailed,
     /// HTTP handshake failed.
@@ -40,8 +40,8 @@ impl std::error::Error for Error {
     }
 }
 
-impl From<smoltcp::socket::tcp::ConnectError> for Error {
-    fn from(e: smoltcp::socket::tcp::ConnectError) -> Self {
+impl From<dpdk_net::socket::ConnectError> for Error {
+    fn from(e: dpdk_net::socket::ConnectError) -> Self {
         Error::Connect(e)
     }
 }

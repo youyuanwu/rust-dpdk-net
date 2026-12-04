@@ -4,14 +4,103 @@ use crate::device::DpdkDevice;
 use crate::runtime::{ReactorHandle, ReactorInner};
 use futures_io::{AsyncRead, AsyncWrite};
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::tcp::{self, ConnectError, ListenError, RecvError, State};
+use smoltcp::socket::tcp::{self, RecvError, State};
 use smoltcp::wire::IpAddress;
 use std::cell::RefCell;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
+
+/// Error initiating a TCP connection in a reactor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectError {
+    InvalidState,
+    Unaddressable,
+    AddrInUse,
+    NoEphemeralPorts,
+    Unsupported,
+    Device(crate::api::Errno),
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidState => f.write_str("invalid TCP socket state"),
+            Self::Unaddressable => f.write_str("unaddressable TCP endpoint"),
+            Self::AddrInUse => f.write_str("TCP local port is already in use"),
+            Self::NoEphemeralPorts => f.write_str("no ephemeral TCP port is available"),
+            Self::Unsupported => f.write_str(
+                "multi-queue active-open ownership and reverse-flow steering are not configured",
+            ),
+            Self::Device(error) => write!(f, "failed to query RX queue configuration: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Device(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<tcp::ConnectError> for ConnectError {
+    fn from(error: tcp::ConnectError) -> Self {
+        match error {
+            tcp::ConnectError::InvalidState => Self::InvalidState,
+            tcp::ConnectError::Unaddressable => Self::Unaddressable,
+        }
+    }
+}
+
+impl From<ConnectError> for io::Error {
+    fn from(error: ConnectError) -> Self {
+        let kind = match error {
+            ConnectError::InvalidState => io::ErrorKind::InvalidInput,
+            ConnectError::Unaddressable | ConnectError::NoEphemeralPorts => {
+                io::ErrorKind::AddrNotAvailable
+            }
+            ConnectError::AddrInUse => io::ErrorKind::AddrInUse,
+            ConnectError::Unsupported => io::ErrorKind::Unsupported,
+            ConnectError::Device(error) => io::Error::from(error).kind(),
+        };
+        io::Error::new(kind, error)
+    }
+}
+
+/// Error binding a TCP listener in a reactor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenError {
+    InvalidState,
+    Unaddressable,
+    AddrInUse,
+}
+
+impl fmt::Display for ListenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidState => "invalid TCP listener state",
+            Self::Unaddressable => "unaddressable TCP listen endpoint",
+            Self::AddrInUse => "TCP local port is already in use",
+        })
+    }
+}
+
+impl std::error::Error for ListenError {}
+
+impl From<tcp::ListenError> for ListenError {
+    fn from(error: tcp::ListenError) -> Self {
+        match error {
+            tcp::ListenError::InvalidState => Self::InvalidState,
+            tcp::ListenError::Unaddressable => Self::Unaddressable,
+        }
+    }
+}
 
 /// A TCP stream between a local and a remote socket.
 ///
@@ -30,6 +119,14 @@ impl TcpStream {
     ///
     /// Returns an error if the connection cannot be initiated (e.g., invalid
     /// state, unspecified local/remote addresses, or port already in use).
+    ///
+    /// A zero `local_port` selects an unused ephemeral port (49152-65535).
+    /// TCP ports are reserved reactor-wide, including listeners and closing
+    /// sockets that still have a local endpoint.
+    ///
+    /// Multi-queue devices and ARP-sharing reactors return
+    /// [`ConnectError::Unsupported`] before allocating ports, buffers, or sockets.
+    /// Cross-worker ownership and reverse-flow steering are not implemented.
     pub fn connect(
         handle: &ReactorHandle,
         remote_addr: IpAddress,
@@ -39,6 +136,23 @@ impl TcpStream {
         tx_buffer_size: usize,
     ) -> Result<Self, ConnectError> {
         let mut inner = handle.inner.borrow_mut();
+        if !inner
+            .device
+            .supports_active_open()
+            .map_err(ConnectError::Device)?
+        {
+            return Err(ConnectError::Unsupported);
+        }
+        let local_port = if local_port == 0 {
+            inner
+                .allocate_tcp_port()
+                .ok_or(ConnectError::NoEphemeralPorts)?
+        } else {
+            if inner.tcp_port_in_use(local_port) {
+                return Err(ConnectError::AddrInUse);
+            }
+            local_port
+        };
 
         let rx_buffer = tcp::SocketBuffer::new(vec![0; rx_buffer_size]);
         let tx_buffer = tcp::SocketBuffer::new(vec![0; tx_buffer_size]);
@@ -125,7 +239,8 @@ impl TcpStream {
     /// Close the stream gracefully and wait for shutdown to complete.
     ///
     /// Initiates a graceful shutdown (FIN) and waits until the connection
-    /// reaches the Closed or TimeWait state.
+    /// reaches the Closed or TimeWait state. The reactor retains dropped
+    /// TIME_WAIT sockets until smoltcp expires them before allowing port reuse.
     pub async fn close(&self) -> io::Result<()> {
         std::future::poll_fn(|cx| self.poll_close_io(cx)).await
     }
@@ -258,28 +373,7 @@ impl AsyncWrite for TcpStream {
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
-        let mut inner = self.reactor.borrow_mut();
-
-        // Check the socket state to decide how to clean up
-        let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
-        match socket.state() {
-            // Already fully closed - safe to remove immediately
-            State::Closed | State::TimeWait => {
-                inner.sockets.remove(self.handle);
-            }
-            // In graceful shutdown - add to orphan list for deferred cleanup
-            // The reactor will remove these once they reach Closed/TimeWait
-            State::FinWait1 | State::FinWait2 | State::Closing | State::LastAck => {
-                inner.orphaned_closing.push(self.handle);
-            }
-            // Still active - abort to send RST, then defer cleanup
-            // We can't remove immediately because the RST needs to be transmitted
-            // in the next poll_egress cycle
-            _ => {
-                socket.abort();
-                inner.orphaned_closing.push(self.handle);
-            }
-        }
+        self.reactor.borrow_mut().retire_tcp_socket(self.handle);
     }
 }
 
@@ -327,6 +421,9 @@ impl TcpListener {
     ) -> Result<Self, ListenError> {
         let backlog = backlog.max(1); // At least 1 socket
         let mut inner = handle.inner.borrow_mut();
+        if inner.tcp_port_in_use(port) {
+            return Err(ListenError::AddrInUse);
+        }
         let mut handles = Vec::with_capacity(backlog);
 
         for _ in 0..backlog {
