@@ -34,7 +34,9 @@ DpdkApp::new()
     .gateway(Ipv4Address::new(10, 0, 0, 1))
     .run(|ctx: WorkerContext| async move {
         let listener = TcpListener::bind(&ctx.reactor, 8080, 4096, 4096).unwrap();
-        serve(listener, app, std::future::pending::<()>()).await;
+        serve(listener, app, std::future::pending::<()>())
+            .await
+            .expect("HTTP server failed");
     });
 ```
 
@@ -50,6 +52,14 @@ DpdkApp::new()
 ## Shutdown
 
 `run()` blocks until all worker closures return. After all workers exit, the EthDev is stopped and closed.
+
+The DPDK axum/tonic serving wrappers now return `Result` and drain active
+connections after their shutdown future completes. Accept failures are terminal
+and returned to the worker instead of retried indefinitely.
+
+The default `DpdkApp` runtime does not enable Tokio's timer driver. Its
+reactor uses its own monotonic clock; using the shared HTTP server's optional
+shutdown deadline requires a timer-enabled Tokio runtime.
 
 ## Multi-Queue ARP
 

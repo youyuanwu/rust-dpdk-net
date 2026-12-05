@@ -18,6 +18,7 @@ dpdk-net-util.workspace = true
 futures-core.workspace = true
 http.workspace = true
 hyper.workspace = true
+http-local = { workspace = true, features = ["tonic"] }
 hyper-util = { workspace = true, features = ["tokio", "server-auto", "service"] }
 smoltcp.workspace = true
 tokio.workspace = true

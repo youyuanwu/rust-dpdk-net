@@ -2,20 +2,50 @@
 
 gRPC support for dpdk-net via [tonic](https://github.com/hyperium/tonic). Built on top of `DpdkApp` and reuses the axum module for the server side (see [Axum.md](Axum.md)).
 
-Module: [`dpdk-net-util/src/tonic/`](../../dpdk-net-util/src/tonic/)  
+Module: [`dpdk-net-tonic/src/tonic/`](../../dpdk-net-tonic/src/tonic/)
+
 Tests: [`tonic_grpc_test.rs`](../../dpdk-net-test/tests/tonic_grpc_test.rs) (on-lcore), [`tonic_bridge_test.rs`](../../dpdk-net-test/tests/tonic_bridge_test.rs) (bridge), [`tonic_bridge_tls_test.rs`](../../dpdk-net-test/tests/tonic_bridge_tls_test.rs) (bridge + TLS)
 
 ## Server (on-lcore)
 
-`dpdk_net_util::tonic::serve()` accepts `tonic::service::Routes`, converts via `.into_axum_router()`, and delegates to `dpdk_net_util::axum::serve()`. Bypasses `tonic::transport::Server::serve()` which requires `Send` streams.
+`dpdk_net_tonic::tonic::serve()` passes a DPDK listener and
+`tonic::service::Routes` directly to `http_local::tonic::serve()`. It bypasses
+`tonic::transport::Server::serve()`, which requires `Send` streams.
 
-Mixed REST + gRPC: call `.into_axum_router()` yourself, merge with axum routes, and use `dpdk_net_util::axum::serve()` directly.
+Mixed REST + gRPC: call `.into_axum_router()` yourself, merge with axum routes, and use `dpdk_net_tonic::axum::serve()` directly.
+
+The DPDK entry points now return
+`Result<(), http_local::ServeError<ListenError>>` and use tracked graceful
+shutdown rather than the former stop-accepting-only behavior. The listener
+implements the connection-result stream directly. Accept failures are returned,
+not retried indefinitely.
+
+The optional `tonic` feature of [http-local](../../http-local/README.md) also
+supports other transport-neutral incoming streams and an explicit drain
+deadline. The deadline requires a timer-enabled Tokio runtime; `DpdkApp` does
+not enable Tokio's timer driver by default.
 
 ## Client (on-lcore)
 
-`DpdkGrpcChannel` wraps a persistent HTTP/2 `Connection` and implements `tower::Service<http::Request<tonic::body::Body>>`, satisfying `GrpcService` via blanket impl. Replaces `tonic::transport::Channel` which requires `Send`.
+`DpdkGrpcChannel` retains DPDK dialing and delegates to
+`http_local::tonic::Channel`, which wraps an already-handshaken HTTP/2
+connection and implements `tower::Service<http::Request<tonic::body::Body>>`.
+This satisfies `GrpcService` via blanket impl and replaces
+`tonic::transport::Channel`, which requires `Send`.
 
-The channel injects scheme and authority from the connect URI into outgoing requests (tonic generates path-only URIs, hyper requires full URIs). This mirrors tonic's internal `AddOrigin` middleware.
+The shared channel injects scheme and authority into tonic's path-only request
+URIs and delegates readiness to hyper's `poll_ready`, rather than interpreting
+its `is_ready` hint as the service readiness contract. Construction returns
+typed endpoint/protocol errors instead of panicking. DPDK convenience dialing
+requires an IP literal, explicit valid port, and cleartext `http` scheme; these
+failures are rejected before TCP allocation. Existing DPDK connect signatures,
+error type and response-future type are preserved.
+
+The neutral `tonic` feature does not enable tonic's native transport. It can
+be used by other `!Send` backends without DPDK or protobuf build tools. The
+shared test suite runs real tonic RPCs over in-memory `!Send` I/O, checking
+origin injection, gRPC status propagation, HTTP/2 enforcement and endpoint
+validation.
 
 ---
 
@@ -23,7 +53,7 @@ The channel injects scheme and authority from the connect URI into outgoing requ
 
 For OS threads, `BridgeTcpStream` is `Send`, unlocking tonic's native `tonic::transport` APIs — `serve_with_incoming_shutdown` for the server and `Endpoint::connect_with_connector` for the client.
 
-Module: [`dpdk-net-util/src/tonic/bridge/`](../../dpdk-net-util/src/tonic/bridge/)
+Module: [`dpdk-net-tonic/src/tonic/bridge/`](../../dpdk-net-tonic/src/tonic/bridge/)
 
 ### Architecture
 
@@ -54,7 +84,7 @@ Server::builder()                                │
 
 `BridgeConnector` returns `TokioIo<BridgeIo>` because tonic's connector path requires hyper 1.x IO traits, while the server path uses tokio IO traits directly.
 
-### TLS (feature-gated: `tonic-tls`)
+### TLS (feature-gated: `tls`)
 
 TLS for the bridge path via [`tonic-tls`](https://github.com/youyuanwu/tonic-tls) with OpenSSL. TLS termination runs on the OS thread — the DPDK lcore relays raw TCP bytes.
 
@@ -86,12 +116,12 @@ Server::builder()
 ### Module Layout
 
 ```
-dpdk-net-util/src/tonic/
+dpdk-net-tonic/src/tonic/
 ├── mod.rs               # re-exports serve, DpdkGrpcChannel, bridge::*
-├── serve.rs             # on-lcore serve() — delegates to axum::serve
-├── channel.rs           # DpdkGrpcChannel — on-lcore !Send client
+├── serve.rs             # on-lcore serve() — delegates to shared tonic::serve
+├── channel.rs           # DPDK dialing + shared local tonic Channel
 └── bridge/
-    ├── mod.rs           # re-exports + cfg(feature = "tonic-tls") pub mod tls
+    ├── mod.rs           # re-exports + cfg(feature = "tls") pub mod tls
     ├── io.rs            # BridgeIo newtype + Connected impl
     ├── connector.rs     # BridgeConnector — tower::Service<Uri>
     ├── incoming.rs      # BridgeIncoming — Stream adapter
@@ -108,7 +138,7 @@ dpdk-net-util/src/tonic/
 | `Send` | ❌ | ✅ |
 | `Clone` (channel) | ❌ | ✅ |
 | TCP transport | `dpdk_net::TcpStream` (!Send) | `BridgeTcpStream` → `BridgeIo` (Send) |
-| HTTP/2 | manual `Connection` wrapper | tonic-managed |
+| HTTP/2 | shared `http-local` connection/channel | tonic-managed |
 | TLS | ❌ (cleartext h2c only) | ✅ via tonic-tls |
 | HTTP/2 tuning | ❌ | ✅ (`Server::builder()` / `Endpoint` knobs) |
 | Interceptors | manual | ✅ native |
@@ -151,7 +181,7 @@ dpdk-net-util/src/tonic/
 
 9. ~1-2ms handshake latency per new connection (amortized over connection lifetime)
 10. OpenSSL required at build time (`pkg-config openssl`)
-11. On-lcore path remains cleartext — TLS requires `Send` (bridge only)
+11. DPDK convenience dialing remains cleartext; its existing TLS adapters use the bridge
 12. Certificate management is user responsibility via `SslAcceptor` / `SslConnector`
 
 ## References

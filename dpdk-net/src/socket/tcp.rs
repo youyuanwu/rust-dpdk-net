@@ -2,6 +2,7 @@
 
 use crate::device::DpdkDevice;
 use crate::runtime::{ReactorHandle, ReactorInner};
+use futures_core::Stream;
 use futures_io::{AsyncRead, AsyncWrite};
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp::{self, RecvError, State};
@@ -380,7 +381,9 @@ impl Drop for TcpStream {
 /// A TCP socket server, listening for connections.
 ///
 /// Similar to `std::net::TcpListener`, this listens for incoming TCP connections.
-/// Use [`TcpListener::accept`] to accept new connections.
+/// Use [`TcpListener::accept`] or its [`Stream`] implementation to accept connections.
+/// The stream yields connection results and does not end while the listener is
+/// alive; accept failures remain explicit errors.
 ///
 /// Internally maintains multiple listening sockets (based on backlog) to handle
 /// concurrent connection attempts. This ensures there's always at least one socket
@@ -491,6 +494,14 @@ impl TcpListener {
     /// Get the backlog size (number of listening sockets)
     pub fn backlog(&self) -> usize {
         self.handles.len()
+    }
+}
+
+impl Stream for TcpListener {
+    type Item = Result<TcpStream, ListenError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.get_mut().accept()).poll(cx).map(Some)
     }
 }
 

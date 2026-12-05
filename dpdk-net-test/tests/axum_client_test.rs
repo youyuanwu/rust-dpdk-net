@@ -8,14 +8,18 @@ use axum::Router;
 use axum::routing::get;
 
 use dpdk_net::api::rte::eal::EalBuilder;
-use dpdk_net::socket::TcpListener;
+use dpdk_net::socket::{ListenError, TcpListener, TcpStream};
+use dpdk_net_test::watchdog::Watchdog;
 use dpdk_net_tonic::axum::serve;
 use dpdk_net_util::{DpdkApp, DpdkHttpClient, WorkerContext};
 
 use http_body_util::BodyExt;
+use http_local::ServeError;
 use hyper::Request;
 use hyper::body::Bytes;
+use smoltcp::socket::tcp::State;
 use smoltcp::wire::{IpAddress, Ipv4Address};
+use std::time::{Duration, Instant};
 
 use serial_test::serial;
 
@@ -35,10 +39,26 @@ async fn worker_main(ctx: WorkerContext) {
         ctx.queue_id,
     );
 
-    // Build axum router
+    let (slow_started_tx, mut slow_started_rx) = tokio::sync::mpsc::channel(1);
+    let (release_slow, slow_gate) = tokio::sync::watch::channel(false);
     let app = Router::new()
         .route("/", get(hello))
-        .route("/health", get(|| async { "OK" }));
+        .route("/health", get(|| async { "OK" }))
+        .route(
+            "/slow",
+            get(move || {
+                let started = slow_started_tx.clone();
+                let mut gate = slow_gate.clone();
+                async move {
+                    started
+                        .send(())
+                        .await
+                        .expect("Slow request observer closed");
+                    gate.changed().await.expect("Slow request gate closed");
+                    "Drained"
+                }
+            }),
+        );
 
     // Bind listener
     let listener =
@@ -47,8 +67,12 @@ async fn worker_main(ctx: WorkerContext) {
 
     // Spawn the axum server
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_observed_tx, shutdown_observed_rx) = tokio::sync::oneshot::channel();
     let server_task = tokio::task::spawn_local(serve(listener, app, async {
-        let _ = shutdown_rx.await;
+        shutdown_rx.await.expect("Shutdown sender closed");
+        shutdown_observed_tx
+            .send(())
+            .expect("Shutdown observer closed");
     }));
 
     // Give server a moment to start accepting
@@ -106,22 +130,83 @@ async fn worker_main(ctx: WorkerContext) {
     assert_eq!(&body[..], b"OK");
     println!("Client: /health = OK");
 
-    println!("\n✓ Axum + Client test PASSED!");
+    let request = Request::get("/slow")
+        .header("Host", "192.168.1.1:8080")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let response = conn.send_request(request);
+    slow_started_rx
+        .recv()
+        .await
+        .expect("Slow request not started");
+    shutdown_tx
+        .send(())
+        .expect("Server shutdown receiver closed");
+    shutdown_observed_rx.await.expect("Shutdown not observed");
+    assert!(!server_task.is_finished(), "Active request must be drained");
+    release_slow.send(true).expect("Slow request was cancelled");
+    let body = response
+        .await
+        .expect("Draining request failed")
+        .into_body()
+        .collect()
+        .await
+        .expect("Draining body failed")
+        .to_bytes();
+    assert_eq!(body, b"Drained"[..]);
+    server_task
+        .await
+        .expect("Server task panicked")
+        .expect("Axum server failed");
 
-    // Shut down server
-    let _ = shutdown_tx.send(());
-    let _ = server_task.await;
+    let listener =
+        TcpListener::bind_with_backlog(&ctx.reactor, SERVER_PORT + 1, 4096, 4096, 1).unwrap();
+    let peer = TcpStream::connect(
+        &ctx.reactor,
+        IpAddress::Ipv4(SERVER_IP),
+        SERVER_PORT + 1,
+        CLIENT_PORT + 1,
+        4096,
+        4096,
+    )
+    .unwrap();
+    peer.wait_connected()
+        .await
+        .expect("Reset peer did not connect");
+    wait_listener_state(&listener, State::Established).await;
+    peer.abort();
+    wait_listener_state(&listener, State::Closed).await;
+    let result = serve(listener, Router::new(), std::future::pending::<()>()).await;
+    assert!(matches!(
+        result,
+        Err(ServeError::Accept(ListenError::Unaddressable))
+    ));
+    println!("\n✓ Axum + Client test PASSED!");
+}
+
+async fn wait_listener_state(listener: &TcpListener, state: State) {
+    let started = Instant::now();
+    while listener.states() != [state] {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Expected {state:?}, got {:?}",
+            listener.states()
+        );
+        tokio::task::yield_now().await;
+    }
 }
 
 #[test]
 #[serial]
 fn test_axum_serve_with_client() {
     println!("\n=== Axum + HTTP Client Test ===\n");
+    let _watchdog = Watchdog::new(Duration::from_secs(20)).expect("Watchdog failed");
 
     let _eal = EalBuilder::new()
         .no_huge()
         .no_pci()
-        .in_memory()
+        .arg("--no-shconf")
+        .arg("--no-telemetry")
         .core_list("0")
         .vdev("net_ring0")
         .init()

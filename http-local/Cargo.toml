@@ -1,0 +1,44 @@
+[package]
+name = "http-local"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "HTTP clients and servers for !Send transports, powered by Tokio local tasks"
+readme = "README.md"
+
+[features]
+default = ["http1"]
+http1 = [
+    "dep:bytes", "dep:futures-core", "dep:futures-io", "dep:futures-util",
+    "dep:http", "dep:http-body-util", "dep:hyper-util", "dep:tokio-util",
+    "dep:tower-service", "dep:tracing",
+    "hyper/client", "hyper/server", "hyper/http1", "hyper-util/http1",
+    "tokio/sync", "tokio/macros", "tokio/time",
+]
+http2 = ["http1", "hyper/http2", "hyper-util/server-auto"]
+axum = ["http1", "dep:axum"]
+tonic = ["http2", "axum", "dep:tonic"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, optional = true }
+bytes = { version = "1", optional = true }
+futures-core = { version = "0.3", optional = true }
+futures-io = { version = "0.3", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"], optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"], optional = true }
+tokio = { version = "1", default-features = false, features = ["rt"] }
+tokio-util = { version = "0.7", default-features = false, features = ["compat"], optional = true }
+tower-service = { version = "0.3", optional = true }
+tracing = { version = "0.1", optional = true }
+tonic = { version = "0.14", default-features = false, features = ["router"], optional = true }
+
+[dev-dependencies]
+prost = "0.14"
+tonic-prost = "0.14"
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }

@@ -15,6 +15,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync
 tokio-util.workspace = true
 tracing.workspace = true
 hyper = { workspace = true }
+http-local.workspace = true
 http-body-util.workspace = true
 hyper-util.workspace = true
 socket2.workspace = true

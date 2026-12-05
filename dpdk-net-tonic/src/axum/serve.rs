@@ -7,29 +7,26 @@
 //!
 //! dpdk-net sockets use `Rc<RefCell<...>>` internally, making them `!Send`.
 //! Standard `axum::serve()` requires `Send` streams. This module uses
-//! hyper-util's [`AutoBuilder`] with a [`LocalExecutor`] that spawns tasks
-//! via `tokio::task::spawn_local` instead of `tokio::spawn`.
-//!
-//! [`AutoBuilder`]: hyper_util::server::conn::auto::Builder
+//! `http-local` for protocol handling and local connection execution.
 
 use axum::Router;
-use dpdk_net::socket::TcpListener;
-use dpdk_net_util::LocalExecutor;
-use hyper_util::rt::TokioIo;
-use hyper_util::server::conn::auto::Builder as AutoBuilder;
-use hyper_util::service::TowerToHyperService;
-use tokio_util::compat::FuturesAsyncReadCompatExt;
-use tracing::{debug, error, info};
+use dpdk_net::socket::{ListenError, TcpListener};
+use http_local::ServeError;
+use tracing::info;
 
 use std::future::Future;
 
 /// Serve an axum [`Router`] on a dpdk-net [`TcpListener`].
 ///
 /// Accepts connections and serves each one using hyper's auto-detection
-/// (HTTP/1.1 or HTTP/2 cleartext). Uses [`LocalExecutor`] to handle
+/// (HTTP/1.1 or HTTP/2 cleartext). Uses `http-local` to handle
 /// `!Send` futures from dpdk-net's socket types.
 ///
-/// Runs until the `shutdown` future completes.
+/// Shutdown stops acceptance and drains existing connections, following the
+/// shared server's axum-like defaults with no implicit drain deadline.
+/// Accept and connection-task failures are returned instead of retried.
+/// Use [`http_local::axum::serve`] directly for an explicit shutdown deadline,
+/// with a Tokio runtime whose timer driver is enabled.
 ///
 /// # Example
 ///
@@ -50,47 +47,21 @@ use std::future::Future;
 ///         let app = app.clone();
 ///         async move {
 ///             let listener = TcpListener::bind(&ctx.reactor, 8080, 4096, 4096).unwrap();
-///             serve(listener, app, std::future::pending::<()>()).await;
+///             serve(listener, app, std::future::pending::<()>())
+///                 .await
+///                 .expect("Axum server failed");
 ///         }
 ///     });
 /// ```
-pub async fn serve(mut listener: TcpListener, app: Router, shutdown: impl Future<Output = ()>) {
+pub async fn serve(
+    listener: TcpListener,
+    app: Router,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ServeError<ListenError>> {
     info!("Axum server starting");
-    let mut conn_id = 0u64;
-
-    tokio::pin!(shutdown);
-
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            result = listener.accept() => {
-                match result {
-                    Ok(stream) => {
-                        let id = conn_id;
-                        conn_id += 1;
-                        debug!(conn_id = id, "Connection accepted");
-
-                        let app = app.clone();
-                        let io = TokioIo::new(stream.compat());
-
-                        tokio::task::spawn_local(async move {
-                            let result = AutoBuilder::new(LocalExecutor)
-                                .serve_connection(io, TowerToHyperService::new(app))
-                                .await;
-
-                            match result {
-                                Ok(()) => debug!(conn_id = id, "Connection closed"),
-                                Err(e) => debug!(conn_id = id, error = %e, "Connection error"),
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        error!(error = ?e, "Accept failed");
-                    }
-                }
-            }
-        }
-    }
-
+    let result = http_local::axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await;
     info!("Axum server stopped");
+    result
 }
