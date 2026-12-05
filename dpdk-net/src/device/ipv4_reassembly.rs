@@ -1,4 +1,4 @@
-//! Isolated, bounded IPv4/TCP reassembly. Not attached to live device ingress.
+//! Bounded IPv4/TCP reassembly for explicitly configured ingress domains.
 
 use std::fmt;
 use std::ops::Range;
@@ -33,6 +33,36 @@ pub struct Ipv4ReassemblyConfig {
     pub reserve_mbufs: u32,
     /// DPDK expires an assembly when elapsed milliseconds exceed this value.
     pub timeout_ms: u64,
+}
+
+impl Ipv4ReassemblyConfig {
+    pub fn validate(&self) -> crate::api::Result<()> {
+        if self.max_datagrams == 0
+            || self
+                .max_datagrams
+                .div_ceil(4)
+                .checked_next_power_of_two()
+                .and_then(|buckets| buckets.checked_mul(8))
+                .is_none()
+            || !(2..=MAX_FRAGMENTS).contains(&self.max_fragments)
+            || !(40..=usize::from(u16::MAX)).contains(&self.max_packet_len)
+            || self.max_retained_bytes == 0
+            || self.timeout_ms == 0
+            || self.reserve_mbufs == 0
+        {
+            return Err(Errno::EINVAL);
+        }
+        Ok(())
+    }
+
+    /// Validate pool-dependent limits before launching application workers.
+    pub fn validate_for_pool(&self, pool: &MemPool) -> crate::api::Result<()> {
+        self.validate()?;
+        if self.reserve_mbufs >= unsafe { (*pool.as_ptr()).size } {
+            return Err(Errno::EINVAL);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -171,20 +201,9 @@ impl Ipv4Reassembler {
         local_ip: Ipv4Address,
         config: Ipv4ReassemblyConfig,
     ) -> crate::api::Result<Self> {
-        let buckets = config
-            .max_datagrams
-            .div_ceil(4)
-            .checked_next_power_of_two()
-            .filter(|buckets| buckets.checked_mul(8).is_some())
-            .ok_or(Errno::EINVAL)?;
-        if config.max_datagrams == 0
-            || !(2..=MAX_FRAGMENTS).contains(&config.max_fragments)
-            || !(40..=usize::from(u16::MAX)).contains(&config.max_packet_len)
-            || config.max_retained_bytes == 0
-            || config.timeout_ms == 0
-            || config.reserve_mbufs == 0
-            || config.reserve_mbufs >= unsafe { (*pool.as_ptr()).size }
-            || !local_mac.is_unicast()
+        config.validate_for_pool(&pool)?;
+        let buckets = config.max_datagrams.div_ceil(4).next_power_of_two();
+        if !local_mac.is_unicast()
             || local_ip.is_unspecified()
             || local_ip.is_multicast()
             || local_ip.is_broadcast()

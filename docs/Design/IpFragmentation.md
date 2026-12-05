@@ -10,10 +10,26 @@ monotonic millisecond clock for admission and idle expiry. Its byte limit covers
 retained mbuf allocations; normalization additionally allocates one bounded
 complete frame, which becomes the caller's responsibility.
 
-Live ingress integration, RSS qualification/dispatch, bounded completion inboxes,
-and coordinated application lifetime remain proposed. smoltcp fragmentation is
-still disabled, and normal application behavior is unchanged. No NIC placement
-contract has been packet-qualified by this work.
+The [explicit device ingress and dispatch path](../../dpdk-net/src/device/ipv4_dispatch.rs)
+is also implemented: validated ordinary 40-byte-key Toeplitz mapping, bounded
+per-worker inboxes, a global completed-frame allocation budget, round-robin ingress,
+and idle maintenance. Byte permits remain held through RX-token consumption;
+abandoned inboxes are released so they cannot strand the shared byte budget.
+
+The [crate-local application test](../../dpdk-net-util/src/app/tests.rs) uses the
+shared prepared-worker runner. It verifies queue-zero fragments completing TCP
+exchanges on worker one, including an out-of-order fragmented SYN, invalid TCP
+checksum rejection, three-source ingress fairness, unexpected-queue rejection,
+idle expiry, monotonic deadline continuity, buffered fragment progress under
+local TX backpressure, ordinary-packet retention/order, and buffer reclamation.
+Queue zero's application returns before
+worker one's exchanges, exercising coordinated fragment/ARP service lifetime.
+
+Production `DpdkApp::run` still prepares no fragment endpoints. There is no public
+fragment-mode builder or steering override yet; production qualification,
+fail-closed enabled startup, and its unsupported-PMD test remain follow-up work.
+smoltcp fragmentation remains disabled. No NIC placement contract has been
+packet-qualified by this work.
 
 ## Problem
 
@@ -38,8 +54,9 @@ the second problem.
 
 The current [application configuration](../../dpdk-net-util/src/app.rs) requests
 nonfragmented TCP RSS. The [workspace smoltcp features](../../Cargo.toml) do not
-enable IPv4 reassembly, so fragments are currently rejected even in single-queue
-operation. ARP reply distribution is independent of this issue.
+enable IPv4 reassembly, so default devices still reject fragments. Explicitly
+attached device reassembly handles them before smoltcp. ARP reply distribution
+is independent of this issue.
 
 ## Decision
 
@@ -271,6 +288,26 @@ ordinary ingress, egress, async tasks, or timer maintenance from progressing.
 Preserve existing native burst ordering; TCP may still observe ordinary network
 reordering while one datagram waits for reassembly.
 
+Local TX backpressure retains the existing conservative RX policy: no additional
+ordinary-packet drop policy is introduced. With fragment ingress attached, a full
+local TX batch still allows processing fragments in the current bounded native
+burst, including fragments behind retained ordinary packets. Ordinary packets
+stay buffered in their original order, and local smoltcp delivery waits for TX
+capacity. At most one burst is fetched when the native buffer is empty; no
+refill occurs until its retained ordinary packets drain.
+
+Consequently, prolonged queue-zero congestion can still slow the shared fragment
+service once an ordinary batch is retained. This is accepted backpressure, not
+independent per-worker progress or a loss-free guarantee: the hardware RX ring
+can eventually overflow. Existing fragment admission and completion-inbox limits
+still apply.
+
+Application interface initialization and reactor polling use
+`smoltcp::time::Instant::from(std::time::Instant::now())`, not smoltcp's wall-clock
+`Instant::now()`. Direct callers must use the same monotonic clock domain for
+initialization and subsequent polling. System-clock changes must not alter
+assembly retention deadlines.
+
 The enabled mode must have finite limits for:
 
 - Concurrent datagrams and fragments per datagram.
@@ -346,6 +383,11 @@ lifetime. Tests must exercise that same path, not a second implementation of
 reassembly, dispatch, or shutdown. Only port setup and the source of the steering
 description differ.
 
+The prepared pool must be the actual server RX mbuf pool. The ring fabric
+allocates server-bound fragments from that pool, rather than passing buffers from
+an unrelated peer pool. This preserves the reassembler's ownership and lifetime
+checks instead of weakening them for tests.
+
 Keep the harness and preparation helper under `#[cfg(test)]` in
 `dpdk-net-util`'s application module, where they can access the private runner.
 The crate already has a dev-dependency on `dpdk-net-test`; reuse its ring, EAL,
@@ -365,7 +407,9 @@ offset zero with `MF` set, to queue zero before attempting TCP parsing. Add
 explicit fault injection for unexpected placement, loss, reordering, and
 malformed fragments; do not weaken the existing fixture's rejection checks.
 
-Alongside positive shared-runner scenarios, test that the ordinary
+Implemented pre-launch negative tests reject steering/queue-count mismatches and
+pool reserves that cannot fit the prepared pool. Alongside these scenarios, once
+the production opt-in exists, test that the ordinary
 fragment-enabled `DpdkApp::run` startup path rejects an unsupported ring device
 before launching workers. Also test invalid steering descriptions through the
 shared validator. Existing fragment-disabled ring application tests remain
@@ -423,6 +467,10 @@ Required focused cases include:
 - Production startup rejection of an unsupported ring device, plus invalid
   test-owned steering descriptions rejected by the shared validator.
 - Fragment pressure while ordinary TCP, ARP, egress, and timers keep progressing.
+- Full queue-zero TX with remote fragments behind buffered ordinary packets;
+  verify completion, retained packet order, and paused refilling until TX resumes.
+- A reactor poll preserves an assembly admitted with monotonic timestamps,
+  rather than prematurely expiring it using wall-clock time.
 - Default-disabled behavior and single-queue local delivery.
 
 Reuse [native test support](../../dpdk-net-test/src/) and the

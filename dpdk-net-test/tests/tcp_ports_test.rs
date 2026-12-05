@@ -84,8 +84,11 @@ async fn multiqueue_active_opens_are_rejected(pool: &Arc<MemPool>) -> dpdk_net::
             if let Some(endpoint) = endpoint {
                 device = device.with_arp_fanout(endpoint)?;
             }
-            let mut iface =
-                Interface::new(Config::new(LOCAL_MAC.into()), &mut device, Instant::now());
+            let mut iface = Interface::new(
+                Config::new(LOCAL_MAC.into()),
+                &mut device,
+                Instant::from(std::time::Instant::now()),
+            );
             iface.update_ip_addrs(|addresses| {
                 addresses.push(IpCidr::new(LOCAL_IP.into(), 24)).unwrap();
             });
@@ -167,7 +170,11 @@ fn tcp_ports_and_bridge_cancellation() -> dpdk_net::Result<()> {
         1500,
         2048,
     );
-    let mut iface = Interface::new(Config::new(LOCAL_MAC.into()), &mut device, Instant::now());
+    let mut iface = Interface::new(
+        Config::new(LOCAL_MAC.into()),
+        &mut device,
+        Instant::from(std::time::Instant::now()),
+    );
     iface.update_ip_addrs(|addresses| {
         addresses.push(IpCidr::new(LOCAL_IP.into(), 24)).unwrap();
     });
