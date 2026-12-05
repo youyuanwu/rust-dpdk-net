@@ -15,30 +15,53 @@ execution, not localhost-only networking. No DPDK, AF_XDP or smoltcp dependency.
 
 Without protocol features, only `LocalExecutor` is exposed.
 
-## Example
+## Examples
 
-Enable `http-local`'s `axum` feature. This example uses Tokio TCP to demonstrate
-the adapter; DPDK/XDP backends can supply their own incoming connection stream.
-Also add `axum`, `futures-util`, `tokio` with `rt`, `macros` and `net`, and
-`tokio-util` with `compat`.
+### Client
+
+With the default `http1` feature, pass connected futures-I/O from your backend
+while a Tokio runtime is running. The example also uses `bytes`, `futures-io`,
+`http-body-util`, `hyper` and `tokio` with its `rt` feature.
+
+```rust,no_run
+use bytes::Bytes;
+use futures_io::{AsyncRead, AsyncWrite};
+use http_body_util::Empty;
+use http_local::{BoxError, Connection};
+use hyper::Request;
+
+async fn get(io: impl AsyncRead + AsyncWrite + Unpin + 'static) -> Result<(), BoxError> {
+    tokio::task::LocalSet::new().run_until(async move {
+        let mut connection = Connection::http1(io).await?;
+        let request = Request::get("/")
+            .header("Host", "example.test")
+            .body(Empty::<Bytes>::new())?;
+        let response = connection.send_request(request).await?;
+        println!("Status: {}", response.status());
+        Ok(())
+    }).await
+}
+```
+
+### Server (`axum` feature)
+
+Pass your backend's incoming connection stream while a Tokio runtime is running.
+The example also uses `axum`, `futures-core`, `futures-io` and `tokio`.
 
 ```rust,no_run
 use axum::{Router, routing::get};
-use futures_util::stream;
-use tokio::net::TcpListener;
-use tokio_util::compat::TokioAsyncReadCompatExt;
+use futures_core::Stream;
+use futures_io::{AsyncRead, AsyncWrite};
+use http_local::ServeError;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve<T, E>(incoming: impl Stream<Item = Result<T, E>>) -> Result<(), ServeError<E>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + 'static,
+    E: 'static,
+{
+    let app = Router::new().route("/", get(|| async { "Hello from http-local!" }));
     tokio::task::LocalSet::new().run_until(async {
-        let listener = TcpListener::bind("127.0.0.1:3000").await?;
-        let incoming = stream::unfold(listener, |listener| async {
-            let result = listener.accept().await.map(|(io, _)| io.compat());
-            Some((result, listener))
-        });
-        let app = Router::new().route("/", get(|| async { "Hello from http-local!" }));
-        http_local::axum::serve(incoming, app).await?;
-        Ok(())
+        http_local::axum::serve(incoming, app).await
     }).await
 }
 ```

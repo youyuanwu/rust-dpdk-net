@@ -1,32 +1,58 @@
-//! HTTP client for DPDK networks.
+//! Application utilities and HTTP clients for DPDK networks.
 //!
-//! Provides HTTP/1.1 and HTTP/2 client functionality over `dpdk-net` TCP
-//! streams using hyper's low-level connection API.
+//! Provides [`DpdkApp`], HTTP/1.1 and HTTP/2 clients, pooling and OS-thread bridges.
+//! Local sockets and clients are `!Send`; bridge handles are `Send + Sync`.
 //!
-//! All types in this crate are `!Send` because the underlying DPDK streams
-//! use `Rc<RefCell<...>>`. Use `spawn_local` / `LocalSet` for async tasks.
+//! # Examples
 //!
-//! # Quick start
+//! ## Application runner
 //!
-//! ```ignore
-//! use dpdk_net_util::{DpdkHttpClient, Connection};
+//! Initialize EAL first, then run a greeting server. Replace the network settings
+//! with your deployment's values.
+//!
+//! ```no_run
+//! use dpdk_net::socket::TcpListener;
+//! use dpdk_net_util::DpdkApp;
+//! use smoltcp::wire::Ipv4Address;
+//!
+//! fn run() {
+//!     DpdkApp::new()
+//!         .eth_dev(0)
+//!         .ip(Ipv4Address::new(10, 0, 0, 10))
+//!         .gateway(Ipv4Address::new(10, 0, 0, 1))
+//!         .run(|ctx| async move {
+//!             let mut listener = TcpListener::bind(&ctx.reactor, 8080, 4096, 4096)
+//!                 .expect("TCP bind failed");
+//!             loop {
+//!                 let stream = listener.accept().await.expect("TCP accept failed");
+//!                 stream.send(b"Hello from DPDK!\n").await.expect("TCP send failed");
+//!                 stream.close().await.expect("TCP close failed");
+//!             }
+//!         });
+//! }
+//! ```
+//!
+//! ## HTTP client
+//!
+//! Run this HTTP request inside a Tokio `LocalSet` with a polling, single-queue
+//! DPDK reactor. The example also uses `http-body-util` for an empty request body.
+//!
+//! ```no_run
+//! use bytes::Bytes;
 //! use dpdk_net::runtime::ReactorHandle;
+//! use dpdk_net_util::DpdkHttpClient;
+//! use http_body_util::Empty;
 //! use smoltcp::wire::IpAddress;
 //!
-//! async fn run(reactor: &ReactorHandle) {
-//!     // Option A: helper function
-//!     let mut conn = dpdk_net_util::http1_connect(
-//!         reactor,
-//!         IpAddress::v4(10, 0, 0, 1), 8080, 1234,
-//!         16384, 16384,
-//!     ).await.unwrap();
-//!     // conn.send_request(req).await ...
-//!
-//!     // Option B: client with config
+//! async fn get(reactor: &ReactorHandle) -> Result<(), Box<dyn std::error::Error>> {
 //!     let client = DpdkHttpClient::new(reactor.clone());
-//!     let mut conn = client.connect(
-//!         IpAddress::v4(10, 0, 0, 1), 8080, 1234
-//!     ).await.unwrap();
+//!     let mut connection = client.connect(IpAddress::v4(10, 0, 0, 1), 8080, 0).await?;
+//!     let request = hyper::Request::get("/")
+//!         .header("Host", "10.0.0.1:8080")
+//!         .body(Empty::<Bytes>::new())?;
+//!     let response = connection.send_request(request).await?;
+//!     println!("Status: {}", response.status());
+//!     Ok(())
 //! }
 //! ```
 

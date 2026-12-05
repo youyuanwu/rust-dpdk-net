@@ -9,6 +9,61 @@
 //! point. The `tonic` feature adds local gRPC channels and serving. No DPDK or
 //! other native packet-I/O library is required.
 
+#![cfg_attr(
+    feature = "http1",
+    doc = r#"
+# Client
+
+Pass connected futures-I/O from your backend while a Tokio runtime is running:
+
+```no_run
+use bytes::Bytes;
+use futures_io::{AsyncRead, AsyncWrite};
+use http_body_util::Empty;
+use http_local::{BoxError, Connection};
+use hyper::Request;
+
+async fn get(io: impl AsyncRead + AsyncWrite + Unpin + 'static) -> Result<(), BoxError> {
+    tokio::task::LocalSet::new().run_until(async move {
+        let mut connection = Connection::http1(io).await?;
+        let request = Request::get("/")
+            .header("Host", "example.test")
+            .body(Empty::<Bytes>::new())?;
+        let response = connection.send_request(request).await?;
+        println!("Status: {}", response.status());
+        Ok(())
+    }).await
+}
+```
+"#
+)]
+#![cfg_attr(
+    feature = "axum",
+    doc = r#"
+# Server (`axum` feature)
+
+Pass your backend's incoming connection stream while a Tokio runtime is running.
+
+```no_run
+use axum::{Router, routing::get};
+use futures_core::Stream;
+use futures_io::{AsyncRead, AsyncWrite};
+use http_local::ServeError;
+
+async fn serve<T, E>(incoming: impl Stream<Item = Result<T, E>>) -> Result<(), ServeError<E>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + 'static,
+    E: 'static,
+{
+    let app = Router::new().route("/", get(|| async { "Hello from http-local!" }));
+    tokio::task::LocalSet::new().run_until(async {
+        http_local::axum::serve(incoming, app).await
+    }).await
+}
+```
+"#
+)]
+
 mod executor;
 pub use executor::LocalExecutor;
 

@@ -4,24 +4,19 @@ Application utilities for [dpdk-net](../dpdk-net/README.md): `DpdkApp`,
 `WorkerContext`, local HTTP clients/pooling and TCP/UDP bridges to OS threads.
 HTTP protocol handling delegates to [http-local](../http-local/README.md).
 
-## Example
+## Examples
 
-Initialize EAL and run a greeting server on one lcore. Replace the CPU, PCI
-address and network settings with your deployment's values. This example also
-uses `dpdk-net`, `smoltcp` and `futures-util` with its `io` feature.
+### Application runner
+
+Initialize EAL first, then run a greeting server. Replace the network settings
+with your deployment's values.
 
 ```rust,no_run
-use dpdk_net::{api::rte::eal::EalBuilder, socket::TcpListener};
+use dpdk_net::socket::TcpListener;
 use dpdk_net_util::DpdkApp;
-use futures_util::io::AsyncWriteExt;
 use smoltcp::wire::Ipv4Address;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _eal = EalBuilder::new()
-        .core_list("0")
-        .allow("0000:00:04.0")
-        .init()?;
-
+fn run() {
     DpdkApp::new()
         .eth_dev(0)
         .ip(Ipv4Address::new(10, 0, 0, 10))
@@ -30,11 +25,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut listener = TcpListener::bind(&ctx.reactor, 8080, 4096, 4096)
                 .expect("TCP bind failed");
             loop {
-                let mut stream = listener.accept().await.expect("TCP accept failed");
-                stream.write_all(b"Hello from DPDK!\n").await.expect("TCP write failed");
+                let stream = listener.accept().await.expect("TCP accept failed");
+                stream.send(b"Hello from DPDK!\n").await.expect("TCP send failed");
                 stream.close().await.expect("TCP close failed");
             }
         });
+}
+```
+
+### HTTP client
+
+Run this HTTP request inside a Tokio `LocalSet` with a polling, single-queue
+DPDK reactor. The example also uses `bytes`, `dpdk-net`, `smoltcp` and
+`http-body-util` for an empty request body.
+
+```rust,no_run
+use bytes::Bytes;
+use dpdk_net::runtime::ReactorHandle;
+use dpdk_net_util::DpdkHttpClient;
+use http_body_util::Empty;
+use smoltcp::wire::IpAddress;
+
+async fn get(reactor: &ReactorHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let client = DpdkHttpClient::new(reactor.clone());
+    let mut connection = client.connect(IpAddress::v4(10, 0, 0, 1), 8080, 0).await?;
+    let request = hyper::Request::get("/")
+        .header("Host", "10.0.0.1:8080")
+        .body(Empty::<Bytes>::new())?;
+    let response = connection.send_request(request).await?;
+    println!("Status: {}", response.status());
     Ok(())
 }
 ```
