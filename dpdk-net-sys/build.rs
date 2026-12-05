@@ -55,6 +55,10 @@ fn generate_bindings(cflags: &[String]) {
         .allowlist_function("rte_eal_process_type")
         .allowlist_function("rte_pktmbuf_free_bulk")
         .allowlist_function("rte_mempool_avail_count") // this can be removed
+        .allowlist_function("rte_ip_frag_table_create")
+        .allowlist_function("rte_ip_frag_table_destroy")
+        .allowlist_function("rte_ip_frag_table_del_expired_entries")
+        .allowlist_function("rte_ip_frag_free_death_row")
         .allowlist_function("rte_ring_create")
         .allowlist_function("rte_ring_free")
         .allowlist_function("rte_eth_from_rings")
@@ -116,6 +120,7 @@ fn generate_bindings(cflags: &[String]) {
         .allowlist_var("RTE_ETH_NAME_MAX_LEN")
         // RSS hash type constants (from wrapper.h static consts)
         .allowlist_var("RUST_RTE_ETH_RSS_.*")
+        .allowlist_var("RUST_IP_FRAG_MAX_FRAG")
         .header("include/wrapper.h");
 
     let bindings = bgbuilder

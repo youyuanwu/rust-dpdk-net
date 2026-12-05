@@ -7,6 +7,7 @@
 #include <rte_eal.h>
 #include <rte_eth_ring.h>
 #include <rte_ethdev.h>
+#include <rte_ip_frag.h>
 #include <rte_mbuf.h>
 #include <rte_lcore.h>
 #include <rte_launch.h>
@@ -32,6 +33,11 @@ char* rust_pktmbuf_adj(struct rte_mbuf *m, uint16_t len);
 int rust_pktmbuf_trim(struct rte_mbuf *m, uint16_t len);
 void rust_pktmbuf_reset(struct rte_mbuf *m);
 uint16_t rust_pktmbuf_data_room_size(struct rte_mempool *mp);
+int rust_pktmbuf_copy_packet(const struct rte_mbuf *m, uint8_t *buffer, uint32_t len);
+uint64_t rust_ip_frag_mbuf_size(const struct rte_mbuf *m, const struct rte_mempool *pool);
+struct rte_mbuf *rust_ipv4_frag_reassemble(struct rte_ip_frag_tbl *table,
+    struct rte_ip_frag_death_row *death_row, struct rte_mbuf *m, uint64_t timestamp);
+static const uint32_t RUST_IP_FRAG_MAX_FRAG = RTE_LIBRTE_IP_FRAG_MAX_FRAG;
 
 // Ethernet RX/TX burst wrappers (static inline functions)
 uint16_t rust_eth_rx_burst(uint16_t port_id, uint16_t queue_id,

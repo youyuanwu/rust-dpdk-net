@@ -163,7 +163,9 @@ pub struct DpdkDevice {
   This minimizes DPDK API calls and improves cache locality.
 - **TX**: Non-blocking flush. Attempts to send once per poll cycle without spinning.
   If the hardware TX ring is full, packets remain in `tx_batch` for the next cycle.
-  This prevents TX backpressure from blocking RX (which would cause packet drops).
+  Local RX delivery pauses when the software TX batch is also full. Explicit
+  fragment ingress can still process buffered fragments, but retained ordinary
+  packets prevent RX refilling until local delivery resumes.
 
 ### Reactor
 
@@ -173,7 +175,7 @@ The async polling loop that drives network I/O. Runtime-agnostic — works with 
 impl Reactor<DpdkDevice> {
     pub async fn run_with_batch_size(self, batch_size: usize, cancel: Rc<Cell<bool>>) {
         while !cancel.get() {
-            let timestamp = Instant::now();
+            let timestamp = Instant::from(std::time::Instant::now());
             let mut packets_processed = 0;
 
             // Process ingress in batches

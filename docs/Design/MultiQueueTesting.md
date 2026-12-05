@@ -184,6 +184,16 @@ configuration path. Its warning about unsupported RSS is expected for this
 fixture: the external fabric, not the PMD, supplies packet distribution.
 This intentionally leaves RSS programming to the separate virtio gate.
 
+The [fragment reassembly tests](IpFragmentation.md#ring-test-startup-seam) use a
+different entry point because the proposed production mode requires strict RSS
+readback and placement qualification. The
+[crate-local harness](../../dpdk-net-util/src/app/tests.rs) supplies an explicit
+software steering model to the same private worker runner used by normal
+`DpdkApp::run`. It does not add a public steering override or fake PMD
+capabilities. Production startup still supplies no fragment endpoints; adding
+the qualified opt-in and testing rejection of unsupported PMDs remain future
+work. The existing fragment-disabled application scenario is unchanged.
+
 All workers bind the same server IP and TCP listening port. Each reports its
 queue/lcore ID, verified request flow identity and round, and completion through
 thread-safe test channels. The fabric independently checks wire tuples against

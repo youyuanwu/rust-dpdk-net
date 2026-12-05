@@ -1,6 +1,7 @@
 use arrayvec::ArrayVec;
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
+use smoltcp::wire::{EthernetAddress, Ipv4Address};
 use std::sync::Arc;
 
 use crate::api::rte::eth::EthDev;
@@ -9,7 +10,8 @@ use crate::api::rte::pktmbuf::MemPool;
 use crate::api::rte::queue::{RxQueue, TxQueue};
 
 use super::arp::ARP_FRAME_SIZE;
-use super::{ArpFanout, ArpStats};
+use super::ipv4_dispatch::{CompletedFrame, FragmentIngress, is_fragment};
+use super::{ArpFanout, ArpStats, Ipv4FragmentDispatch, Ipv4FragmentStats, Ipv4ReassemblyStats};
 
 /// Default headroom reserved at the front of each mbuf (matches RTE_PKTMBUF_HEADROOM)
 pub const DEFAULT_MBUF_HEADROOM: usize = 128;
@@ -27,6 +29,24 @@ pub struct DpdkRxToken {
 enum ReceivedPacket {
     Network(Mbuf),
     Arp([u8; ARP_FRAME_SIZE]),
+    Reassembled(CompletedFrame),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IngressSource {
+    Network,
+    Arp,
+    Reassembled,
+}
+
+impl IngressSource {
+    fn next(self) -> Self {
+        match self {
+            Self::Network => Self::Arp,
+            Self::Arp => Self::Reassembled,
+            Self::Reassembled => Self::Network,
+        }
+    }
 }
 
 impl phy::RxToken for DpdkRxToken {
@@ -37,6 +57,7 @@ impl phy::RxToken for DpdkRxToken {
         match self.packet {
             ReceivedPacket::Network(mbuf) => f(mbuf.data()),
             ReceivedPacket::Arp(bytes) => f(&bytes),
+            ReceivedPacket::Reassembled(frame) => f(frame.bytes()),
         }
     }
 }
@@ -52,7 +73,8 @@ pub struct DpdkDevice {
     #[allow(dead_code)] // Validated in constructor, stored for debugging/future use
     mbuf_capacity: usize,
     arp_fanout: Option<ArpFanout>,
-    prefer_arp: bool,
+    fragments: Option<FragmentIngress>,
+    next_ingress: IngressSource,
 }
 
 impl DpdkDevice {
@@ -91,7 +113,8 @@ impl DpdkDevice {
             mtu,
             mbuf_capacity,
             arp_fanout: None,
-            prefer_arp: true,
+            fragments: None,
+            next_ingress: IngressSource::Arp,
         }
     }
 
@@ -113,8 +136,42 @@ impl DpdkDevice {
         self.arp_fanout.as_ref().map(ArpFanout::stats)
     }
 
+    /// Attach explicit fragment steering. The caller must qualify wire placement
+    /// and the RSS mapping; `DpdkApp` does not enable this automatically.
+    pub fn with_ipv4_fragment_dispatch(
+        mut self,
+        dispatch: Ipv4FragmentDispatch,
+        mac: EthernetAddress,
+        ip: Ipv4Address,
+    ) -> crate::api::Result<Self> {
+        if self.fragments.is_some() || dispatch.queue_id() != self.rxq.queue_id() {
+            return Err(crate::api::Errno::EINVAL);
+        }
+        let ingress = FragmentIngress::new(dispatch, self.mempool.clone(), mac, ip)?;
+        if EthDev::new(self.rxq.port_id()).info()?.nb_rx_queues != ingress.queues() {
+            return Err(crate::api::Errno::EINVAL);
+        }
+        self.fragments = Some(ingress);
+        Ok(self)
+    }
+
+    pub fn ipv4_fragment_stats(&self) -> Option<Ipv4FragmentStats> {
+        self.fragments
+            .as_ref()
+            .map(|ingress| ingress.dispatch.stats())
+    }
+
+    pub fn ipv4_reassembly_stats(&self) -> Option<Ipv4ReassemblyStats> {
+        self.fragments.as_ref().and_then(FragmentIngress::stats)
+    }
+
     pub(crate) fn supports_active_open(&self) -> crate::api::Result<bool> {
-        if self.arp_fanout.is_some() {
+        if self.arp_fanout.is_some()
+            || self
+                .fragments
+                .as_ref()
+                .is_some_and(|ingress| ingress.queues() > 1)
+        {
             return Ok(false);
         }
         let info = EthDev::new(self.rxq.port_id()).info()?;
@@ -129,6 +186,19 @@ impl DpdkDevice {
 
             // pop() must preserve wire order, especially for successive MAC updates.
             self.rx_batch.reverse();
+        }
+    }
+
+    fn process_buffered_fragments(&mut self, timestamp: Instant) {
+        let Some(ingress) = &mut self.fragments else {
+            return;
+        };
+        // The reversed burst is bounded at 64 packets. Remove fragments in wire
+        // order while preserving the order and ownership of ordinary packets.
+        for index in (0..self.rx_batch.len()).rev() {
+            if is_fragment(self.rx_batch[index].data()) {
+                ingress.push(self.rx_batch.remove(index), timestamp);
+            }
         }
     }
 
@@ -178,33 +248,63 @@ impl Device for DpdkDevice {
     where
         Self: 'a;
 
-    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if let Some(ingress) = &mut self.fragments {
+            ingress.maintain(timestamp);
+        }
         self.flush_tx();
         if self.tx_batch.is_full() {
+            if self.fragments.is_some() {
+                // At most one burst is admitted. Retained ordinary packets
+                // prevent refilling until local TX and delivery resume.
+                self.poll_rx();
+                self.process_buffered_fragments(timestamp);
+            }
             return None;
         }
         self.poll_rx();
 
-        let copied = if self.prefer_arp {
-            self.arp_fanout.as_mut().and_then(ArpFanout::receive)
-        } else {
-            None
-        };
-        let packet = if let Some(reply) = copied {
-            self.prefer_arp = false;
-            ReceivedPacket::Arp(reply)
-        } else if let Some(mbuf) = self.rx_batch.pop() {
-            self.prefer_arp = true;
-            if let Some(fanout) = &mut self.arp_fanout {
-                fanout.forward(mbuf.data());
+        // Each call attempts each source once. Consuming an incomplete fragment
+        // cannot turn into an unbounded drain loop or starve copied ingress.
+        let start = self.next_ingress;
+        let packet = loop {
+            let source = self.next_ingress;
+            self.next_ingress = source.next();
+            let packet = match source {
+                IngressSource::Network => {
+                    if let Some(mbuf) = self.rx_batch.pop() {
+                        if let Some(ingress) = &mut self.fragments
+                            && is_fragment(mbuf.data())
+                        {
+                            ingress.push(mbuf, timestamp);
+                            None
+                        } else {
+                            if let Some(fanout) = &mut self.arp_fanout {
+                                fanout.forward(mbuf.data());
+                            }
+                            Some(ReceivedPacket::Network(mbuf))
+                        }
+                    } else {
+                        None
+                    }
+                }
+                IngressSource::Arp => self
+                    .arp_fanout
+                    .as_mut()
+                    .and_then(ArpFanout::receive)
+                    .map(ReceivedPacket::Arp),
+                IngressSource::Reassembled => self
+                    .fragments
+                    .as_mut()
+                    .and_then(|ingress| ingress.dispatch.receive())
+                    .map(ReceivedPacket::Reassembled),
+            };
+            if packet.is_some() || self.next_ingress == start {
+                break packet;
             }
-            ReceivedPacket::Network(mbuf)
-        } else {
-            self.prefer_arp = false;
-            ReceivedPacket::Arp(self.arp_fanout.as_mut()?.receive()?)
         };
         Some((
-            DpdkRxToken { packet },
+            DpdkRxToken { packet: packet? },
             DpdkTxTokenWithPool {
                 mempool: &self.mempool,
                 tx_batch: &mut self.tx_batch,

@@ -76,7 +76,11 @@ fn test_udp_socket_bind() {
     // Configure smoltcp interface
     let mac = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
     let config = Config::new(mac.into());
-    let mut iface = Interface::new(config, &mut device, Instant::now());
+    let mut iface = Interface::new(
+        config,
+        &mut device,
+        Instant::from(std::time::Instant::now()),
+    );
     iface.update_ip_addrs(|addrs| {
         addrs
             .push(IpCidr::new(IpAddress::Ipv4(SERVER_IP), 24))
@@ -127,7 +131,11 @@ fn test_udp_send_recv_loopback() {
     // Configure smoltcp interface
     let mac = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
     let config = Config::new(mac.into());
-    let mut iface = Interface::new(config, &mut device, Instant::now());
+    let mut iface = Interface::new(
+        config,
+        &mut device,
+        Instant::from(std::time::Instant::now()),
+    );
 
     // Add both server and client IPs (simulating two endpoints on same interface)
     let client_ip = Ipv4Address::new(192, 168, 1, 2);
@@ -201,7 +209,11 @@ fn test_udp_multiple_sockets() {
 
     let mac = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x03]);
     let config = Config::new(mac.into());
-    let mut iface = Interface::new(config, &mut device, Instant::now());
+    let mut iface = Interface::new(
+        config,
+        &mut device,
+        Instant::from(std::time::Instant::now()),
+    );
     iface.update_ip_addrs(|addrs| {
         addrs
             .push(IpCidr::new(IpAddress::Ipv4(SERVER_IP), 24))

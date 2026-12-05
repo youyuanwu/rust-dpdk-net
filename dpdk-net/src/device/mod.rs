@@ -3,6 +3,8 @@
 //! This module provides:
 //! - [`DpdkDevice`]: A smoltcp `Device` implementation backed by DPDK RX/TX queues
 //! - [`ArpFanout`]: Queue-zero reply distribution without a shared neighbor cache
+//! - [`Ipv4Reassembler`]: Bounded reassembly for explicitly configured devices
+//! - [`Ipv4FragmentDispatch`]: Bounded delivery using an explicit TCP RSS mapping
 //!
 //! # Multi-Queue ARP Sharing
 //!
@@ -19,6 +21,12 @@
 
 mod arp;
 mod dpdk_device;
+mod ipv4_dispatch;
+mod ipv4_reassembly;
 
 pub use arp::{ARP_INBOX_CAPACITY, ArpFanout, ArpStats};
 pub use dpdk_device::*;
+pub use ipv4_dispatch::{Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4FragmentStats, Ipv4TcpRss};
+pub use ipv4_reassembly::{
+    Ipv4Reassembler, Ipv4ReassemblyConfig, Ipv4ReassemblyError, Ipv4ReassemblyStats,
+};

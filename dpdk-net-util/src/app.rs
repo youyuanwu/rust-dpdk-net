@@ -6,7 +6,9 @@ use dpdk_net::api::rte::eth::{EthConf, EthDev, EthDevBuilder, RxQueueConf, TxQue
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
 use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
-use dpdk_net::device::{ArpFanout, DpdkDevice};
+use dpdk_net::device::{
+    ArpFanout, DpdkDevice, Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4TcpRss,
+};
 use dpdk_net::runtime::Reactor;
 
 use smoltcp::iface::{Config, Interface};
@@ -17,6 +19,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::runtime::Builder;
 use tracing::{debug, info, warn};
@@ -29,6 +32,40 @@ const DEFAULT_MBUF_DATA_ROOM_SIZE: u16 = 2048 + DEFAULT_MBUF_HEADROOM as u16;
 
 /// Default MTU
 const DEFAULT_MTU: usize = 1500;
+
+struct FragmentSetup {
+    rss: Arc<Ipv4TcpRss>,
+    config: Ipv4FragmentConfig,
+    provenance: &'static str,
+}
+
+struct PreparedWorkers {
+    port_id: u16,
+    pool: Arc<MemPool>,
+    mac: EthernetAddress,
+    ip: Ipv4Address,
+    gateway: Ipv4Address,
+    lcores: Vec<Lcore>,
+    fragments: Option<FragmentSetup>,
+}
+
+struct WorkerSetup {
+    port_id: u16,
+    pool: Arc<MemPool>,
+    mac: EthernetAddress,
+    ip: Ipv4Address,
+    gateway: Ipv4Address,
+    coordinated: bool,
+    remaining: AtomicUsize,
+}
+
+struct WorkerCompletion<'a>(&'a AtomicUsize);
+
+impl Drop for WorkerCompletion<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Builder for configuring and running a DPDK application.
 ///
@@ -216,14 +253,71 @@ impl DpdkApp {
             "Ethernet device configured"
         );
 
+        Self::run_prepared(
+            PreparedWorkers {
+                port_id: self.port_id,
+                pool: mempool.clone(),
+                mac: mac_addr,
+                ip: ip_addr,
+                gateway,
+                lcores,
+                fragments: None,
+            },
+            server,
+        )
+        .expect("Failed to prepare application workers");
+
+        info!("All workers finished, cleaning up");
+        let _ = eth_dev.stop();
+        let _ = eth_dev.close();
+        drop(mempool);
+        info!("DpdkApp shutdown complete");
+    }
+
+    fn run_prepared<F, Fut>(prepared: PreparedWorkers, server: F) -> dpdk_net::Result<()>
+    where
+        F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        let num_queues = prepared.lcores.len();
+        if num_queues == 0 {
+            return Err("No prepared application workers".into());
+        }
+        let fragment_endpoints = if let Some(fragments) = prepared.fragments {
+            fragments
+                .config
+                .reassembly
+                .validate_for_pool(&prepared.pool)?;
+            if usize::from(fragments.rss.queues()) != num_queues
+                || EthDev::new(prepared.port_id).info()?.nb_rx_queues != fragments.rss.queues()
+            {
+                return Err("Fragment steering does not match configured workers/queues".into());
+            }
+            info!(
+                source = fragments.provenance,
+                "Using explicitly prepared fragment steering"
+            );
+            Ipv4FragmentDispatch::new(fragments.rss, fragments.config)?
+                .into_iter()
+                .map(Some)
+                .collect::<Vec<_>>()
+        } else {
+            (0..num_queues).map(|_| None).collect()
+        };
+        let coordinated = fragment_endpoints.iter().any(Option::is_some);
+        let setup = Arc::new(WorkerSetup {
+            port_id: prepared.port_id,
+            pool: prepared.pool,
+            mac: prepared.mac,
+            ip: prepared.ip,
+            gateway: prepared.gateway,
+            coordinated,
+            remaining: AtomicUsize::new(num_queues),
+        });
         let arp_endpoints = if num_queues > 1 {
             info!("Multi-queue mode: distributing ARP replies from queue zero");
             let queue_ids: Vec<_> = (0..num_queues as u16).collect();
-            ArpFanout::new(&queue_ids)
-                .expect("Failed to create ARP fan-out")
-                .into_iter()
-                .map(Some)
-                .collect()
+            ArpFanout::new(&queue_ids)?.into_iter().map(Some).collect()
         } else {
             vec![None]
         };
@@ -235,31 +329,29 @@ impl DpdkApp {
         let _main_lcore = Lcore::main();
         let mut main_queue_id = 0u16;
         let mut main_arp_endpoint = None;
+        let mut main_fragment_endpoint = None;
 
-        for ((queue_id, lcore), arp_endpoint) in lcores.iter().enumerate().zip(arp_endpoints) {
+        for (((queue_id, lcore), arp_endpoint), fragment_endpoint) in prepared
+            .lcores
+            .iter()
+            .enumerate()
+            .zip(arp_endpoints)
+            .zip(fragment_endpoints)
+        {
             if lcore.is_main() {
                 main_queue_id = queue_id as u16;
                 main_arp_endpoint = arp_endpoint;
+                main_fragment_endpoint = fragment_endpoint;
                 continue; // Run on main thread after launching workers
             }
 
-            let mempool = mempool.clone();
+            let setup = setup.clone();
             let server = server.clone();
             let queue_id = queue_id as u16;
-            let port_id = self.port_id;
 
             lcore
                 .launch(move || {
-                    Self::run_worker(
-                        queue_id,
-                        port_id,
-                        mempool,
-                        mac_addr,
-                        ip_addr,
-                        gateway,
-                        arp_endpoint,
-                        server,
-                    );
+                    Self::run_worker(queue_id, arp_endpoint, fragment_endpoint, setup, server);
                     0
                 })
                 .expect("Failed to launch on worker lcore");
@@ -268,38 +360,24 @@ impl DpdkApp {
         // Run main queue on main lcore
         Self::run_worker(
             main_queue_id,
-            self.port_id,
-            mempool.clone(),
-            mac_addr,
-            ip_addr,
-            gateway,
             main_arp_endpoint,
+            main_fragment_endpoint,
+            setup,
             server,
         );
 
         // Wait for all workers to finish
         Lcore::wait_all_workers();
 
-        info!("All workers finished, cleaning up");
-
-        // Cleanup
-        let _ = eth_dev.stop();
-        let _ = eth_dev.close();
-        drop(mempool);
-
-        info!("DpdkApp shutdown complete");
+        Ok(())
     }
 
     /// Run a single worker on the current lcore.
-    #[allow(clippy::too_many_arguments)]
     fn run_worker<F, Fut>(
         queue_id: u16,
-        port_id: u16,
-        mempool: Arc<MemPool>,
-        mac_addr: EthernetAddress,
-        ip_addr: Ipv4Address,
-        gateway: Ipv4Address,
         arp_endpoint: Option<ArpFanout>,
+        fragment_endpoint: Option<Ipv4FragmentDispatch>,
+        setup: Arc<WorkerSetup>,
         server: Arc<F>,
     ) where
         F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
@@ -314,27 +392,39 @@ impl DpdkApp {
         );
 
         // Create DPDK device for this queue
-        let rxq = RxQueue::new(port_id, queue_id);
-        let txq = TxQueue::new(port_id, queue_id);
+        let rxq = RxQueue::new(setup.port_id, queue_id);
+        let txq = TxQueue::new(setup.port_id, queue_id);
         let mbuf_capacity = DEFAULT_MBUF_DATA_ROOM_SIZE as usize - DEFAULT_MBUF_HEADROOM;
-        let mut device = DpdkDevice::new(rxq, txq, mempool, DEFAULT_MTU, mbuf_capacity);
+        let mut device = DpdkDevice::new(rxq, txq, setup.pool.clone(), DEFAULT_MTU, mbuf_capacity);
 
         if let Some(endpoint) = arp_endpoint {
             device = device
                 .with_arp_fanout(endpoint)
                 .expect("Failed to attach ARP endpoint");
         }
+        if let Some(endpoint) = fragment_endpoint {
+            device = device
+                .with_ipv4_fragment_dispatch(endpoint, setup.mac, setup.ip)
+                .expect("Failed to attach fragment dispatch");
+        }
 
         // Configure smoltcp interface
-        let config = Config::new(mac_addr.into());
-        let mut iface = Interface::new(config, &mut device, Instant::now());
+        let config = Config::new(setup.mac.into());
+        let mut iface = Interface::new(
+            config,
+            &mut device,
+            Instant::from(std::time::Instant::now()),
+        );
 
         iface.update_ip_addrs(|ip_addrs| {
             ip_addrs
-                .push(IpCidr::new(IpAddress::Ipv4(ip_addr), 24))
+                .push(IpCidr::new(IpAddress::Ipv4(setup.ip), 24))
                 .unwrap();
         });
-        iface.routes_mut().add_default_ipv4_route(gateway).unwrap();
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(setup.gateway)
+            .unwrap();
 
         // Create tokio runtime
         let rt = Builder::new_current_thread().build().unwrap();
@@ -363,13 +453,23 @@ impl DpdkApp {
             };
 
             // Run user's server/client
+            let completion = WorkerCompletion(&setup.remaining);
             server(ctx).await;
+            drop(completion);
+            if setup.coordinated {
+                while setup.remaining.load(Ordering::Acquire) != 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
 
             // Signal reactor to stop
             reactor_cancel.set(true);
-            let _ = reactor_task.await;
+            reactor_task.await.expect("Application reactor task failed");
         });
 
         debug!(queue_id, "Worker finished");
     }
 }
+
+#[cfg(test)]
+mod tests;

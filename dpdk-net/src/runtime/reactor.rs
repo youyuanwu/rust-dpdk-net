@@ -164,7 +164,11 @@ pub struct Reactor<D: Device> {
 }
 
 impl Reactor<DpdkDevice> {
-    /// Create a new reactor with the given DPDK device and interface
+    /// Create a new reactor with the given DPDK device and interface.
+    ///
+    /// Initialize the interface with
+    /// `smoltcp::time::Instant::from(std::time::Instant::now())` so its timers
+    /// use the same monotonic clock as reactor polling.
     pub fn new(device: DpdkDevice, iface: Interface) -> Self {
         Self {
             inner: Rc::new(RefCell::new(ReactorInner {
@@ -250,7 +254,7 @@ impl Reactor<DpdkDevice> {
     /// ```
     pub async fn run_with_batch_size(self, batch_size: usize, cancel: Rc<Cell<bool>>) {
         while !cancel.get() {
-            let timestamp = Instant::now();
+            let timestamp = Instant::from(std::time::Instant::now());
             let mut packets_processed = 0;
 
             // Process ingress in batches
