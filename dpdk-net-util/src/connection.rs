@@ -3,26 +3,15 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::client::conn::{http1, http2};
 use hyper::{Request, Response};
-use hyper_util::rt::TokioIo;
 
 use dpdk_net::runtime::ReactorHandle;
 use dpdk_net::socket::TcpStream;
 use smoltcp::wire::IpAddress;
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 use crate::error::Error;
-use crate::executor::LocalExecutor;
-
-/// HTTP version to use for a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpVersion {
-    Http1,
-    Http2,
-}
+pub use http_local::HttpVersion;
 
 /// A persistent HTTP connection over a DPDK TCP stream.
 ///
@@ -33,20 +22,7 @@ pub enum HttpVersion {
 /// This type is `!Send` because the underlying DPDK TCP stream uses `Rc`.
 /// All usage must be on a single lcore via `spawn_local`.
 pub struct Connection {
-    sender: ConnectionSender,
-}
-
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
-/// A body type that does not require `Send` or `Sync`.
-///
-/// Uses `Pin<Box<dyn Body>>` since `http_body_util::{BoxBody, UnsyncBoxBody}`
-/// both require `Send` on construction, which dpdk-net streams cannot provide.
-type BoxBody = Pin<Box<dyn hyper::body::Body<Data = Bytes, Error = BoxError>>>;
-
-enum ConnectionSender {
-    Http1(http1::SendRequest<BoxBody>),
-    Http2(http2::SendRequest<BoxBody>),
+    inner: http_local::Connection,
 }
 
 /// Future returned by [`Connection::send_request`].
@@ -55,24 +31,23 @@ enum ConnectionSender {
 /// `Connection`. The request is dispatched eagerly when `send_request`
 /// is called; this future only awaits the response.
 pub struct ResponseFuture {
-    inner: Pin<Box<dyn Future<Output = Result<Response<Incoming>, Error>>>>,
+    inner: http_local::ResponseFuture,
+}
+
+impl From<http_local::ResponseFuture> for ResponseFuture {
+    fn from(inner: http_local::ResponseFuture) -> Self {
+        Self { inner }
+    }
 }
 
 impl Future for ResponseFuture {
     type Output = Result<Response<Incoming>, Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.inner.as_mut().poll(cx)
+        Pin::new(&mut self.inner)
+            .poll(cx)
+            .map(|result| result.map_err(Error::from))
     }
-}
-
-/// Convert any compatible body into our internal `BoxBody`.
-fn into_box_body<B>(body: B) -> BoxBody
-where
-    B: hyper::body::Body<Data = Bytes> + 'static,
-    B::Error: Into<BoxError>,
-{
-    Box::pin(body.map_err(|e| -> BoxError { e.into() }))
 }
 
 impl Connection {
@@ -89,20 +64,14 @@ impl Connection {
         tx_buffer: usize,
     ) -> Result<Self, Error> {
         let io = Self::connect_tcp(reactor, addr, port, local_port, rx_buffer, tx_buffer).await?;
-        let (sender, conn) = http1::handshake(io).await.map_err(Error::Handshake)?;
-        tokio::task::spawn_local(async move {
-            if let Err(e) = conn.await {
-                tracing::error!(error = ?e, "HTTP/1.1 connection error");
-            }
-        });
         Ok(Self {
-            sender: ConnectionSender::Http1(sender),
+            inner: http_local::Connection::http1(io).await?,
         })
     }
 
     /// Create a new HTTP/2 connection.
     ///
-    /// Uses [`LocalExecutor`] for hyper's background tasks since the
+    /// Uses [`crate::LocalExecutor`] for hyper's background tasks since the
     /// stream is `!Send`.
     pub async fn http2(
         reactor: &ReactorHandle,
@@ -113,16 +82,8 @@ impl Connection {
         tx_buffer: usize,
     ) -> Result<Self, Error> {
         let io = Self::connect_tcp(reactor, addr, port, local_port, rx_buffer, tx_buffer).await?;
-        let (sender, conn) = http2::handshake(LocalExecutor, io)
-            .await
-            .map_err(Error::Handshake)?;
-        tokio::task::spawn_local(async move {
-            if let Err(e) = conn.await {
-                tracing::error!(error = ?e, "HTTP/2 connection error");
-            }
-        });
         Ok(Self {
-            sender: ConnectionSender::Http2(sender),
+            inner: http_local::Connection::http2(io).await?,
         })
     }
 
@@ -137,35 +98,22 @@ impl Connection {
         B: hyper::body::Body<Data = Bytes> + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let request = request.map(into_box_body);
-        let inner: Pin<Box<dyn Future<Output = Result<Response<Incoming>, Error>>>> =
-            match &mut self.sender {
-                ConnectionSender::Http1(sender) => {
-                    let fut = sender.send_request(request);
-                    Box::pin(async move { fut.await.map_err(Error::Request) })
-                }
-                ConnectionSender::Http2(sender) => {
-                    let fut = sender.send_request(request);
-                    Box::pin(async move { fut.await.map_err(Error::Request) })
-                }
-            };
-        ResponseFuture { inner }
+        self.inner.send_request(request).into()
     }
 
     /// Check if the connection is still usable for sending requests.
     pub fn is_ready(&self) -> bool {
-        match &self.sender {
-            ConnectionSender::Http1(s) => s.is_ready(),
-            ConnectionSender::Http2(s) => s.is_ready(),
-        }
+        self.inner.is_ready()
     }
 
     /// Returns the HTTP version of this connection.
     pub fn version(&self) -> HttpVersion {
-        match &self.sender {
-            ConnectionSender::Http1(_) => HttpVersion::Http1,
-            ConnectionSender::Http2(_) => HttpVersion::Http2,
-        }
+        self.inner.version()
+    }
+
+    /// Transfer the handshaken HTTP connection to a transport-neutral adapter.
+    pub fn into_inner(self) -> http_local::Connection {
+        self.inner
     }
 
     /// Establish a DPDK TCP connection and wrap it for hyper.
@@ -176,12 +124,12 @@ impl Connection {
         local_port: u16,
         rx_buffer: usize,
         tx_buffer: usize,
-    ) -> Result<TokioIo<Compat<TcpStream>>, Error> {
+    ) -> Result<TcpStream, Error> {
         let stream = TcpStream::connect(reactor, addr, port, local_port, rx_buffer, tx_buffer)?;
         stream
             .wait_connected()
             .await
             .map_err(|()| Error::ConnectionFailed)?;
-        Ok(TokioIo::new(stream.compat()))
+        Ok(stream)
     }
 }

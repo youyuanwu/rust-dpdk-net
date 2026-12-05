@@ -577,6 +577,7 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "dpdk-net-sys",
+ "futures-core",
  "futures-io",
  "nix",
  "rtrb",
@@ -616,6 +617,7 @@ dependencies = [
  "dpdk-net-util",
  "http",
  "http-body-util",
+ "http-local",
  "httparse",
  "hyper",
  "hyper-util",
@@ -649,6 +651,7 @@ dependencies = [
  "dpdk-net-util",
  "futures-core",
  "http",
+ "http-local",
  "hyper",
  "hyper-util",
  "smoltcp",
@@ -669,9 +672,10 @@ dependencies = [
  "dpdk-net",
  "dpdk-net-test",
  "futures-io",
+ "http",
  "http-body-util",
+ "http-local",
  "hyper",
- "hyper-util",
  "serial_test",
  "smoltcp",
  "tokio",
@@ -1026,6 +1030,29 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+]
+
+[[package]]
+name = "http-local"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-core",
+ "futures-io",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tower",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]

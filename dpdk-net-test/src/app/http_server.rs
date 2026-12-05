@@ -56,22 +56,7 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 
 use tokio_util::sync::CancellationToken;
 
-/// A local executor for hyper that uses spawn_local instead of spawn.
-///
-/// Since our TcpStream is !Send (uses Rc), we need an executor that
-/// spawns tasks on the local thread.
-#[derive(Clone, Copy)]
-pub struct LocalExecutor;
-
-impl<F> hyper::rt::Executor<F> for LocalExecutor
-where
-    F: std::future::Future + 'static,
-    F::Output: 'static,
-{
-    fn execute(&self, fut: F) {
-        tokio::task::spawn_local(fut);
-    }
-}
+pub use http_local::LocalExecutor;
 
 /// HTTP echo service handler - echoes the request body back.
 ///

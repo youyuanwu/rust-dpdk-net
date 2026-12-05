@@ -12,6 +12,27 @@ env:
   LIBCLANG_PATH: /usr/lib/llvm-21/lib
 
 jobs:
+  http-local:
+    runs-on: ubuntu-26.04
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust toolchain
+      uses: actions-rust-lang/setup-rust-toolchain@v2
+      with:
+        components: clippy
+    - name: Test HTTP/1.1 without DPDK installed
+      run: cargo test --locked -p http-local
+    - name: Test HTTP/2, axum and tonic without DPDK installed
+      run: cargo test --locked -p http-local --all-features
+    - name: Check feature combinations
+      run: |
+        cargo check --locked -p http-local --no-default-features
+        cargo check --locked -p http-local --no-default-features --features axum
+        cargo check --locked -p http-local --no-default-features --features http2
+        cargo check --locked -p http-local --no-default-features --features tonic
+    - name: Lint local HTTP
+      run: cargo clippy --locked -p http-local --all-targets --all-features -- -D warnings
+
   dpdk:
     runs-on: ubuntu-26.04
     steps:

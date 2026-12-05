@@ -6,12 +6,23 @@ The axum integration is built **on top of `DpdkApp`** (see [App.md](App.md)). `D
 
 ## Implementation Status
 
-✅ **Implemented** in `dpdk-net-util` crate (feature: `axum`):
+✅ **Implemented** in `dpdk-net-tonic`, backed by [http-local](../../http-local/README.md):
 - `serve()` function — accepts `TcpListener`, `Router`
-- Uses `AutoBuilder` from hyper-util with `LocalExecutor` from `dpdk-net-util`
+- Delegates acceptance and HTTP task ownership to `http_local::axum::serve`
 - Bridges axum's tower `Service` to hyper via `TowerToHyperService`
 - Auto-detects HTTP/1.1 and HTTP/2 (cleartext h2c)
-- Available via `dpdk_net_util::axum::serve`
+- Available via `dpdk_net_tonic::axum::serve`
+
+The DPDK API now returns `Result<(), http_local::ServeError<ListenError>>`.
+Shutdown stops acceptance and drains active connections, following the shared
+server's axum-like defaults without an implicit drain deadline. Accept failures
+are terminal rather than logged and retried indefinitely. This intentionally
+replaces the earlier stop-accepting-only behavior.
+
+For an explicit deadline, pass the listener directly to
+`http_local::axum::serve` and configure `with_shutdown_timeout`. That operation
+requires a timer-enabled Tokio runtime; the default `DpdkApp` runtime does not
+enable Tokio timers.
 
 🔲 **Not yet implemented:**
 - `serve_with_config()` / `ServeConfig` (HTTP/2 tuning, max connections)
@@ -35,14 +46,15 @@ The axum integration is built **on top of `DpdkApp`** (see [App.md](App.md)). `D
 
 ### How It Works
 
-1. `serve()` runs an accept loop on `listener.accept()`
-2. Each accepted stream is wrapped: `TokioIo::new(stream.compat())` (using `tokio_util::compat`)
-3. `Router` is cloned per connection and wrapped with `TowerToHyperService` to bridge tower's `Service` to hyper's `Service`
-4. `AutoBuilder::new(LocalExecutor).serve_connection(io, service)` handles HTTP/1.1 or HTTP/2
+1. `TcpListener` implements `futures_core::Stream` by polling its existing accept future.
+2. The DPDK wrapper passes that stream, Router and shutdown signal to the shared server.
+3. The shared server owns connection tasks, clones/wraps the Router and adapts futures-I/O for hyper.
+4. The shared protocol builder handles HTTP/1.1 or HTTP/2, and connection logging lives in the shared layer.
 
 **Key detail:** `serve_connection()` requires `I: Read + Write + Unpin + 'static` but does **not** require `Send` on `I`. Only `serve_connection_with_upgrades()` requires `Send`. This is why our `!Send` streams work.
 
-See: [serve.rs](../../dpdk-net-util/src/axum/serve.rs)
+See: [DPDK adapter](../../dpdk-net-tonic/src/axum/serve.rs) and
+[shared server](../../http-local/src/server.rs).
 
 ---
 
@@ -50,8 +62,12 @@ See: [serve.rs](../../dpdk-net-util/src/axum/serve.rs)
 
 ```rust
 /// Serve an axum Router on a dpdk-net TcpListener.
-/// Runs until the `shutdown` future completes.
-pub async fn serve(listener: TcpListener, app: Router, shutdown: impl Future<Output = ()>);
+/// Stops acceptance on shutdown, then drains active connections.
+pub async fn serve(
+    listener: TcpListener,
+    app: Router,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), http_local::ServeError<ListenError>>;
 ```
 
 ### Usage
@@ -65,7 +81,9 @@ DpdkApp::new()
         let app = app.clone();
         async move {
             let listener = TcpListener::bind(&ctx.reactor, 8080, 4096, 4096).unwrap();
-            serve(listener, app, std::future::pending::<()>()).await;
+            serve(listener, app, std::future::pending::<()>())
+                .await
+                .expect("Axum server failed");
         }
     });
 ```
@@ -74,10 +92,10 @@ DpdkApp::new()
 
 ## Limitations
 
-1. **Cannot use `axum::serve()` directly** — requires `Send` bounds. Use `dpdk_net_util::axum::serve()` instead.
+1. **Cannot use `axum::serve()` directly** — requires `Send` bounds. Use `dpdk_net_tonic::axum::serve()` or `http_local::serve()` instead.
 2. **Single-threaded per lcore** — connections are pinned to the lcore that received the SYN (via RSS hash).
 3. **Shared state must be `Send + Sync`** — each lcore is a separate OS thread. Use `Arc<AtomicU64>`, not `Rc<Cell<_>>`.
-4. **No WebSocket upgrade with task migration** — WebSocket connections stay on the same lcore.
+4. **No WebSocket/HTTP upgrades** — hyper's upgrade I/O path requires `Send`.
 5. **Some middleware may not compile** — if it requires `Send` on response bodies. Standard extractors (`Json`, `Query`, `Path`, `State`) work fine.
 
 ---
@@ -85,10 +103,8 @@ DpdkApp::new()
 ## Module Structure
 
 ```
-dpdk-net-util/
+dpdk-net-tonic/
 ├── src/
-│   ├── app.rs             # DpdkApp builder and run logic
-│   ├── context.rs         # WorkerContext definition
 │   └── axum/
 │       ├── mod.rs         # Re-exports serve
 │       └── serve.rs       # serve()
@@ -100,14 +116,14 @@ No `tower` dependency needed — `hyper_util::service::TowerToHyperService` hand
 
 ## Feature Comparison
 
-| Feature | `axum::serve` | `dpdk_net_util::axum::serve` |
+| Feature | `axum::serve` | `dpdk_net_tonic::axum::serve` |
 |---------|---------------|------------------------|
 | Router support | ✅ | ✅ |
 | Middleware | ✅ | ✅ |
 | State extraction | ✅ | ✅ |
 | HTTP/1.1 | ✅ | ✅ |
 | HTTP/2 (h2c) | ✅ | ✅ |
-| Graceful shutdown | ✅ | ✅ (via `shutdown` future parameter) |
+| Graceful shutdown | ✅ (drains connections) | ✅ (shared tracked server) |
 | Multi-threaded | ✅ | ❌ (single-threaded per lcore) |
 | `Send` streams | Required | Not required |
 | Cross-thread task spawn | ✅ | ❌ |
@@ -118,8 +134,8 @@ No `tower` dependency needed — `hyper_util::service::TowerToHyperService` hand
 
 - [DpdkApp Design](App.md)
 - [HTTP Client Design](Client.md)
-- [Implementation: serve.rs](../../dpdk-net-axum/src/serve.rs)
-- [Test: axum_client_test.rs](../../dpdk-net-axum/tests/axum_client_test.rs)
+- [Implementation: serve.rs](../../dpdk-net-tonic/src/axum/serve.rs)
+- [Test: axum_client_test.rs](../../dpdk-net-test/tests/axum_client_test.rs)
 - [axum source - serve.rs](https://github.com/tokio-rs/axum/blob/main/axum/src/serve.rs)
 - [hyper-util AutoBuilder](https://docs.rs/hyper-util/latest/hyper_util/server/conn/auto/struct.Builder.html)
 - [hyper-util TowerToHyperService](https://docs.rs/hyper-util/latest/hyper_util/service/struct.TowerToHyperService.html)

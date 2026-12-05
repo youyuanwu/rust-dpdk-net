@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "dpdk-net", "dpdk-net-util", "dpdk-net-tonic", "dpdk-net-quinn", "dpdk-net-sys",
   "dpdk-net-test",
+  "http-local",
   "tests/dpdk-bench-client",
   "tests/dpdk-bench-server",
 ]
@@ -60,3 +61,4 @@ dpdk-net-tonic = { path = "dpdk-net-tonic", version = "0.1.0" }
 dpdk-net-quinn = { path = "dpdk-net-quinn", version = "0.1.0" }
 dpdk-net-sys = { path = "dpdk-net-sys", version = "0.1.0" }
 dpdk-net-test = { path = "dpdk-net-test" }
+http-local = { path = "http-local", version = "0.1.0" }

@@ -28,8 +28,9 @@ This enables building network applications (HTTP servers, proxies, etc.) that by
                                    ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                       Framework Layer                               │
-│   dpdk-net-util (DpdkApp, WorkerContext, HTTP client,               │
-│                  axum serve, tonic serve/channel)                    │
+│   http-local (local HTTP client/server, optional axum)               │
+│   dpdk-net-util (DpdkApp, WorkerContext, DPDK HTTP adapters)           │
+│   dpdk-net-tonic (DPDK axum serve, tonic serve/channel)               │
 └─────────────────────────────────────────────────────────────────────┘
                                    │
                                    ▼
@@ -56,8 +57,8 @@ This enables building network applications (HTTP servers, proxies, etc.) that by
 ## Features
 
 - **Async/await support** - `TcpListener`, `TcpStream` with `futures_io::AsyncRead`/`AsyncWrite`; runtime-agnostic
-- **axum integration** - Serve axum `Router` directly on DPDK sockets (`dpdk-net-util` feature: `axum`)
-- **tonic gRPC** - gRPC server and client over DPDK (`dpdk-net-util` feature: `tonic`)
+- **axum integration** - Serve axum `Router` directly on DPDK sockets (`dpdk-net-tonic`)
+- **tonic gRPC** - gRPC server and client over DPDK (`dpdk-net-tonic`)
 - **QUIC ([Quinn](https://github.com/quinn-rs/quinn))** - Quinn endpoints over DPDK UDP sockets (`dpdk-net-util` feature: `quinn`)
 - **gRPC over HTTP/3** - [tonic-h3](https://github.com/youyuanwu/tonic-h3) gRPC via QUIC/H3 over DPDK
 - **HTTP client** - `DpdkHttpClient` for HTTP/1.1 and HTTP/2 requests (`dpdk-net-util`)
@@ -71,16 +72,22 @@ This enables building network applications (HTTP servers, proxies, etc.) that by
 |-------|-------------|
 | `dpdk-net` | Core library: DPDK wrappers, smoltcp integration, async TCP sockets |
 | `dpdk-net-sys` | FFI bindings to DPDK C library (generated via bindgen) |
-| `dpdk-net-util` | `DpdkApp`, `WorkerContext`, HTTP client, `LocalExecutor`, axum `serve()`, tonic `serve()` + `DpdkGrpcChannel`, Quinn/QUIC adapter (`DpdkQuinnRuntime`) |
+| `http-local` | Transport-neutral local HTTP clients/servers and optional axum/tonic integration; no DPDK required |
+| `dpdk-net-util` | `DpdkApp`, `WorkerContext`, DPDK HTTP client/pool, shared `LocalExecutor` re-export, OS-thread bridges |
+| `dpdk-net-tonic` | DPDK axum serving, tonic gRPC serving/channels and native-transport bridges |
 | `dpdk-net-test` | Test harness, example servers, integration tests |
 
 ## Documentation
+- [Local HTTP](http-local/README.md) - Transport-neutral `!Send` HTTP clients and servers
 - [Architecture](docs/Architecture.md) - Crate structure and implementation details
 - [Design](docs/Design/) - Design docs for DpdkApp, Axum, Tonic, HTTP Client
 - [Benchmarks](docs/Bench/Benchmark.md) - Performance comparison with tokio on Azure
 - [Limitations](docs/Limitations.md) - Known limitations and constraints
 
 ## Requirements
+
+These requirements apply to the DPDK backends. `http-local` builds without DPDK;
+see its [README](http-local/README.md) for local HTTP usage.
 
 - Linux with hugepages configured
 - DPDK-compatible NIC (Intel, Mellanox, etc.) or virtual device for testing
@@ -123,7 +130,7 @@ sudo cmake --build build --target dpdk_install
 
 ```rust
 use dpdk_net_util::{DpdkApp, WorkerContext};
-use dpdk_net_util::axum::serve;
+use dpdk_net_tonic::axum::serve;
 use dpdk_net::socket::TcpListener;
 use axum::{Router, routing::get};
 use smoltcp::wire::Ipv4Address;
@@ -142,7 +149,9 @@ fn main() {
             let app = app.clone();
             async move {
                 let listener = TcpListener::bind(&ctx.reactor, 8080, 4096, 4096).unwrap();
-                serve(listener, app, std::future::pending::<()>()).await;
+                serve(listener, app, std::future::pending::<()>())
+                    .await
+                    .expect("Axum server failed");
             }
         });
 }
@@ -151,14 +160,16 @@ fn main() {
 ### Tonic gRPC Server
 
 ```rust
-use dpdk_net_util::tonic::serve;
+use dpdk_net_tonic::tonic::serve;
 use dpdk_net::socket::TcpListener;
 
 // Inside DpdkApp::run() closure:
 let greeter = GreeterServer::new(MyGreeter::default());
 let routes = tonic::service::Routes::new(greeter);
 let listener = TcpListener::bind(&ctx.reactor, 50051, 4096, 4096).unwrap();
-serve(listener, routes, std::future::pending::<()>()).await;
+serve(listener, routes, std::future::pending::<()>())
+    .await
+    .expect("gRPC server failed");
 ```
 
 ## Project Status

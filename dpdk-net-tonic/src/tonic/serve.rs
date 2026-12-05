@@ -1,9 +1,9 @@
 //! gRPC server for dpdk-net.
 //!
-//! Thin wrapper over [`crate::axum::serve`] that accepts tonic's [`Routes`]
-//! directly, so gRPC users don't need to depend on axum types.
+//! Thin wrapper over [`http_local::tonic::serve`] using a DPDK listener.
 
-use dpdk_net::socket::TcpListener;
+use dpdk_net::socket::{ListenError, TcpListener};
+use http_local::ServeError;
 use tonic::service::Routes;
 use tracing::info;
 
@@ -11,12 +11,20 @@ use std::future::Future;
 
 /// Serve tonic gRPC services on a dpdk-net [`TcpListener`].
 ///
-/// Converts tonic's [`Routes`] to an `axum::Router` via
-/// `.into_axum_router()` and delegates to [`crate::axum::serve`].
+/// Delegates acceptance, HTTP handling and task ownership to
+/// [`http_local::tonic::serve`].
 ///
-/// Runs until the `shutdown` future completes.
-pub async fn serve(listener: TcpListener, routes: Routes, shutdown: impl Future<Output = ()>) {
+/// Shutdown stops acceptance and drains existing connections without an
+/// implicit deadline. Accept and connection-task failures are returned.
+pub async fn serve(
+    listener: TcpListener,
+    routes: Routes,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ServeError<ListenError>> {
     info!("Tonic gRPC server starting");
-    let axum_router = routes.into_axum_router();
-    crate::axum::serve(listener, axum_router, shutdown).await;
+    let result = http_local::tonic::serve(listener, routes)
+        .with_graceful_shutdown(shutdown)
+        .await;
+    info!("Tonic gRPC server stopped");
+    result
 }

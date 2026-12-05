@@ -1,13 +1,13 @@
 //! Tonic gRPC Test over DPDK
 //!
-//! Validates the full gRPC stack: `dpdk_net_util::tonic::serve` runs a Greeter
+//! Validates the full gRPC stack: `dpdk_net_tonic::tonic::serve` runs a Greeter
 //! gRPC server, and a `DpdkGrpcChannel`-backed client sends an RPC and
 //! verifies the response. Both server and client run on the same lcore.
 
 use dpdk_net::api::rte::eal::EalBuilder;
 use dpdk_net::socket::TcpListener;
 use dpdk_net_tonic::tonic::{DpdkGrpcChannel, serve};
-use dpdk_net_util::{DpdkApp, WorkerContext};
+use dpdk_net_util::{DpdkApp, Error, WorkerContext};
 
 use smoltcp::wire::Ipv4Address;
 use tonic::{Request, Response, Status};
@@ -52,6 +52,22 @@ async fn worker_main(ctx: WorkerContext) {
         ctx.queue_id,
     );
 
+    for uri in [
+        "https://192.168.1.1:50051",
+        "http://localhost:50051",
+        "http://192.168.1.1",
+    ] {
+        let result = DpdkGrpcChannel::connect_with(
+            &ctx.reactor,
+            uri.parse().unwrap(),
+            CLIENT_PORT,
+            4096,
+            4096,
+        )
+        .await;
+        assert!(matches!(result, Err(Error::InvalidEndpoint(_))));
+    }
+
     // Build gRPC service
     let greeter = GreeterServer::new(MyGreeter);
     let routes = tonic::service::Routes::new(greeter);
@@ -95,8 +111,13 @@ async fn worker_main(ctx: WorkerContext) {
     println!("\n✓ Tonic gRPC test PASSED!");
 
     // Shut down server
-    let _ = shutdown_tx.send(());
-    let _ = server_task.await;
+    shutdown_tx
+        .send(())
+        .expect("Server shutdown receiver closed");
+    server_task
+        .await
+        .expect("Server task panicked")
+        .expect("gRPC server failed");
 }
 
 #[test]
@@ -107,7 +128,8 @@ fn test_tonic_grpc() {
     let _eal = EalBuilder::new()
         .no_huge()
         .no_pci()
-        .in_memory()
+        .arg("--no-shconf")
+        .arg("--no-telemetry")
         .core_list("0")
         .vdev("net_ring0")
         .init()

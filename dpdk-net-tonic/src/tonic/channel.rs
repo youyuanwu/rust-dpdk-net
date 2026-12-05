@@ -1,7 +1,7 @@
 //! `!Send` gRPC channel backed by a persistent HTTP/2 connection.
 //!
-//! [`DpdkGrpcChannel`] wraps [`dpdk_net_util::Connection`] (HTTP/2 only) and
-//! implements `tower::Service<Request<tonic::body::Body>>`, satisfying tonic's
+//! [`DpdkGrpcChannel`] dials DPDK TCP and delegates to [`http_local::tonic::Channel`],
+//! implementing `tower::Service<Request<tonic::body::Body>>` and satisfying tonic's
 //! [`GrpcService`](tonic::client::GrpcService) trait via blanket impl.
 //!
 //! Use this instead of `tonic::transport::Channel`, which requires `Send`.
@@ -11,7 +11,8 @@ use std::task::{Context, Poll};
 use dpdk_net::runtime::ReactorHandle;
 use dpdk_net_util::{Connection, Error, ResponseFuture};
 use http::Uri;
-use http::uri::{Authority, Scheme};
+use http_local::tonic::{Channel, ChannelError, validate_endpoint};
+use tower::Service;
 
 /// A `!Send` gRPC channel backed by a persistent HTTP/2 connection
 /// over dpdk-net transport.
@@ -21,9 +22,7 @@ use http::uri::{Authority, Scheme};
 ///
 /// Not `Clone` — create one channel per tonic client instance.
 pub struct DpdkGrpcChannel {
-    conn: Connection,
-    scheme: Scheme,
-    authority: Authority,
+    inner: Channel,
 }
 
 impl DpdkGrpcChannel {
@@ -51,57 +50,51 @@ impl DpdkGrpcChannel {
         rx_buffer: usize,
         tx_buffer: usize,
     ) -> Result<Self, Error> {
-        let scheme = uri.scheme().expect("URI must have a scheme").clone();
-        let authority = uri.authority().expect("URI must have authority").clone();
-        let addr: smoltcp::wire::IpAddress = authority
+        validate_endpoint(&uri).map_err(endpoint_error)?;
+        if uri.scheme() != Some(&http::uri::Scheme::HTTP) {
+            return Err(Error::InvalidEndpoint(
+                "DPDK local gRPC dialing supports cleartext http only",
+            ));
+        }
+        let addr: smoltcp::wire::IpAddress = uri
             .host()
+            .ok_or(Error::MissingHost)?
             .parse()
-            .expect("URI host must be an IP address");
-        let port = uri.port_u16().expect("URI must have a port");
+            .map_err(|_| Error::InvalidEndpoint("URI host must be an IP address"))?;
+        let port = uri
+            .port_u16()
+            .ok_or(Error::InvalidEndpoint("URI must have a valid port"))?;
         let conn = Connection::http2(reactor, addr, port, local_port, rx_buffer, tx_buffer).await?;
         Ok(Self {
-            conn,
-            scheme,
-            authority,
+            inner: Channel::new(conn.into_inner(), uri).map_err(endpoint_error)?,
         })
     }
 
     /// Check if the underlying HTTP/2 connection is still usable.
     pub fn is_ready(&self) -> bool {
-        self.conn.is_ready()
+        self.inner.is_ready()
     }
 }
 
-impl tower::Service<http::Request<tonic::body::Body>> for DpdkGrpcChannel {
+impl Service<http::Request<tonic::body::Body>> for DpdkGrpcChannel {
     type Response = http::Response<hyper::body::Incoming>;
     type Error = Error;
     type Future = ResponseFuture;
 
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.conn.is_ready() {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Ready(Err(Error::ConnectionNotReady))
-        }
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner
+            .poll_ready(cx)
+            .map(|result| result.map_err(Error::from))
     }
 
-    fn call(&mut self, mut req: http::Request<tonic::body::Body>) -> Self::Future {
-        // Tonic generates requests with only a path (no scheme/authority).
-        // HTTP/2 over hyper requires a full URI, so inject them here.
-        if req.uri().scheme().is_none() {
-            let path = req
-                .uri()
-                .path_and_query()
-                .cloned()
-                .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
-            let uri = http::Uri::builder()
-                .scheme(self.scheme.clone())
-                .authority(self.authority.clone())
-                .path_and_query(path)
-                .build()
-                .expect("valid URI");
-            *req.uri_mut() = uri;
-        }
-        self.conn.send_request(req)
+    fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+        self.inner.call(request).into()
+    }
+}
+
+fn endpoint_error(error: ChannelError) -> Error {
+    match error {
+        ChannelError::InvalidEndpoint(reason) => Error::InvalidEndpoint(reason),
+        ChannelError::Http2Required => Error::InvalidEndpoint("gRPC requires HTTP/2"),
     }
 }

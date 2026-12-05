@@ -15,6 +15,10 @@ pub enum Error {
     MissingHost,
     /// The connection is closed or not ready.
     ConnectionNotReady,
+    /// Invalid endpoint configuration.
+    InvalidEndpoint(&'static str),
+    /// Constructing a request URI failed.
+    InvalidUri(http::Error),
 }
 
 impl fmt::Display for Error {
@@ -26,6 +30,8 @@ impl fmt::Display for Error {
             Error::Request(e) => write!(f, "HTTP request error: {e}"),
             Error::MissingHost => write!(f, "missing host in request URI"),
             Error::ConnectionNotReady => write!(f, "connection is closed or not ready"),
+            Error::InvalidEndpoint(reason) => write!(f, "invalid endpoint: {reason}"),
+            Error::InvalidUri(error) => write!(f, "invalid request URI: {error}"),
         }
     }
 }
@@ -35,6 +41,7 @@ impl std::error::Error for Error {
         match self {
             Error::Connect(e) => Some(e),
             Error::Handshake(e) | Error::Request(e) => Some(e),
+            Error::InvalidUri(error) => Some(error),
             _ => None,
         }
     }
@@ -43,5 +50,15 @@ impl std::error::Error for Error {
 impl From<dpdk_net::socket::ConnectError> for Error {
     fn from(e: dpdk_net::socket::ConnectError) -> Self {
         Error::Connect(e)
+    }
+}
+
+impl From<http_local::Error> for Error {
+    fn from(error: http_local::Error) -> Self {
+        match error {
+            http_local::Error::Handshake(error) => Self::Handshake(error),
+            http_local::Error::Request(error) => Self::Request(error),
+            http_local::Error::InvalidUri(error) => Self::InvalidUri(error),
+        }
     }
 }
