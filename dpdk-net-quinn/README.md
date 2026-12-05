@@ -8,20 +8,21 @@ task spawning; `DpdkQuinnSocket` implements Quinn's `AsyncUdpSocket`.
 
 Create a bridge pair and register its workers on running DPDK lcores with
 `bridge_workers.spawn(&ctx.reactor)`. On a separate, timer-enabled Tokio runtime,
-pass the bridge handle and a Quinn TLS server configuration to this helper.
+pass `Some(tls)` for a server or `None` for a client to this helper.
 The example also uses `dpdk-net-util` and `quinn`.
 
 ```rust,no_run
 use dpdk_net_quinn::DpdkQuinnRuntime;
 use dpdk_net_util::{BridgeError, DpdkBridge};
 
-async fn server_endpoint(
+async fn endpoint(
     bridge: DpdkBridge,
-    tls: quinn::ServerConfig,
+    server: Option<quinn::ServerConfig>,
+    port: u16,
 ) -> Result<quinn::Endpoint, BridgeError> {
     bridge.wait_ready().await;
     DpdkQuinnRuntime::new(bridge)
-        .endpoint(quinn::EndpointConfig::default(), Some(tls), 4433)
+        .endpoint(quinn::EndpointConfig::default(), server, port)
         .await
 }
 ```

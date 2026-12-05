@@ -10,7 +10,9 @@ native-transport bridges remain here.
   IP-literal host and explicit port.
 - Optional `tls` feature: tonic-tls integration for native-transport bridges.
 
-## Example
+## Examples
+
+### Server
 
 Build `Routes` from your generated tonic services and pass them to this
 [DpdkApp](../dpdk-net-util/README.md) runner. Replace the CPU, PCI address and
@@ -28,7 +30,6 @@ fn serve_grpc(routes: Routes) -> Result<(), Box<dyn std::error::Error>> {
         .core_list("0")
         .allow("0000:00:04.0")
         .init()?;
-
     DpdkApp::new()
         .eth_dev(0)
         .ip(Ipv4Address::new(10, 0, 0, 10))
@@ -50,8 +51,24 @@ fn serve_grpc(routes: Routes) -> Result<(), Box<dyn std::error::Error>> {
 Replace `pending` with your shutdown signal to stop acceptance and drain active
 connections, without a default deadline. Accept errors are returned. Use
 `http-local` directly for a configured drain deadline; that requires a Tokio
-runtime with its timer driver enabled. Client dropping follows Hyper's lifetime
-semantics, not forced cancellation.
+runtime with its timer driver enabled.
+
+### Client
+
+Run inside a Tokio `LocalSet` with a polling, single-queue DPDK reactor. Pass the
+returned channel to your generated tonic client's constructor.
+
+```rust,no_run
+use dpdk_net::runtime::ReactorHandle;
+use dpdk_net_tonic::tonic::DpdkGrpcChannel;
+
+async fn connect(reactor: &ReactorHandle) -> Result<DpdkGrpcChannel, Box<dyn std::error::Error>> {
+    let uri = "http://10.0.0.1:50051".parse()?;
+    Ok(DpdkGrpcChannel::connect(reactor, uri).await?)
+}
+```
+
+Client dropping follows Hyper's lifetime semantics, not forced cancellation.
 
 See [DPDK build requirements](../dpdk-net-sys/README.md) and the
 [gRPC design guide](../docs/Design/Tonic.md).
