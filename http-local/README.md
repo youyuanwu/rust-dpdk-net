@@ -1,146 +1,75 @@
 # http-local
 
 HTTP clients and servers for `!Send` transports, powered by Tokio local tasks.
-Built on hyper, with optional axum and tonic integration. "Local" means local-task
-execution, not localhost-only networking.
-
-This crate does not depend on DPDK, AF_XDP, smoltcp or a native packet-I/O library.
-Transport backends own dialing, acceptance, addresses, source ports and reactors.
-Connected I/O implements `futures_io::AsyncRead + AsyncWrite + Unpin + 'static`.
+Built on Hyper, with optional axum and tonic integration. "Local" means local-task
+execution, not localhost-only networking. No DPDK, AF_XDP or smoltcp dependency.
 
 ## Features
 
-| Feature | Behavior |
+| Feature | Provides |
 |---------|----------|
 | `http1` (default) | HTTP/1.1 clients and servers |
-| `http2` | Adds HTTP/2 clients and automatic HTTP/1.1/HTTP/2 cleartext serving; includes `http1` |
-| `axum` | Adds `http_local::axum::serve` for an axum `Router`; includes `http1` |
-| `tonic` | Adds local tonic channels and serving; includes `http2` and `axum`, not tonic's native transport |
+| `http2` | HTTP/2 and automatic HTTP/1.1/HTTP/2 cleartext serving; includes `http1` |
+| `axum` | Router-specific serving; includes `http1` |
+| `tonic` | Local gRPC channels and serving; includes `http2` and `axum`, not tonic's native transport |
 
-Without protocol features, only `LocalExecutor` is exposed. Axum's own
-handler/state/middleware bounds are unchanged.
+Without protocol features, only `LocalExecutor` is exposed.
 
-## Local execution
+## Example
 
-Run HTTP operations inside a Tokio `LocalSet` (or local runtime):
+Enable `http-local`'s `axum` feature. This example uses Tokio TCP to demonstrate
+the adapter; DPDK/XDP backends can supply their own incoming connection stream.
+Also add `axum`, `futures-util`, `tokio` with `rt`, `macros` and `net`, and
+`tokio-util` with `compat`.
 
-```rust
-let local = tokio::task::LocalSet::new();
-local.run_until(async {
-    // Run your backend reactor and HTTP operations here.
-}).await;
+```rust,no_run
+use axum::{Router, routing::get};
+use futures_util::stream;
+use tokio::net::TcpListener;
+use tokio_util::compat::TokioAsyncReadCompatExt;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tokio::task::LocalSet::new().run_until(async {
+        let listener = TcpListener::bind("127.0.0.1:3000").await?;
+        let incoming = stream::unfold(listener, |listener| async {
+            let result = listener.accept().await.map(|(io, _)| io.compat());
+            Some((result, listener))
+        });
+        let app = Router::new().route("/", get(|| async { "Hello from http-local!" }));
+        http_local::axum::serve(incoming, app).await?;
+        Ok(())
+    }).await
+}
 ```
 
-The crate does not create a runtime or start a backend reactor. I/O, connectors,
-services, request bodies and their futures do not need to implement `Send`.
-Hyper still requires body and service errors to convert to
-`Box<dyn std::error::Error + Send + Sync>`.
-Configured shutdown deadlines require the enclosing Tokio runtime's timer
-driver to be enabled; a `LocalSet` does not enable that driver itself.
+## API and lifecycle
 
-## Client
+- Run operations in a Tokio `LocalSet` or local runtime. Connected I/O implements
+  `futures_io::AsyncRead + AsyncWrite + Unpin + 'static`; I/O, bodies and service
+  futures need not be `Send`. Hyper's errors must still be `Send + Sync`, and
+  axum/tonic retain their own handler and state bounds.
+- `Client::new(connector)` accepts an async `Uri`-to-I/O connector.
+  `request` is one-shot; `connect` returns a persistent `Connection`.
+  One-shot URIs must be absolute and omit user information. HTTP/1 supplies a
+  missing `Host` and sends path/query on the wire.
+- Already-connected I/O uses `Connection::http1` or `Connection::http2`.
+  Drivers spawn automatically and log failures. Dropping client handles follows
+  Hyper's lifetime semantics: retained HTTP/2 responses may keep transports alive.
+  Consume or drop bodies; cleanup is asynchronous, with no `close`/`abort` API.
+- `serve(incoming, service)` accepts connection results and a cloneable Tower
+  service. Graceful shutdown/EOF stops acceptance and joins active connections;
+  there is no default cap or drain deadline. An accept error or task panic
+  cancels other connections; individual HTTP errors are logged and isolated.
+- `.with_graceful_shutdown(signal)` enables shutdown.
+  `.with_shutdown_timeout(duration)` bounds draining, cancels/joins remaining
+  tasks and returns `ServeError::ShutdownTimeout`; it requires a timer-enabled
+  Tokio runtime. Cancelling the server future aborts its owned tasks.
+  `.http1_half_close(true)` opts into responses after peer write EOF.
+- `tonic::Channel::new(http2_connection, endpoint)` supplies tonic request
+  origins; `tonic::serve(incoming, routes)` shares the server lifecycle.
+  Channels are local and not `Clone`. Endpoints require an `http`/`https` origin
+  without user information; the backend must provide TLS for `https`.
 
-Supply a connector that maps an owned `hyper::Uri` to connected futures-I/O.
-Connectors may capture worker-local reactor handles:
-
-```rust,ignore
-let client = http_local::Client::new(connector);
-let response = client.request(
-    hyper::Request::get("http://service.test/health")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())?
-).await?;
-```
-
-One-shot requests require an absolute URI without user information.
-HTTP/1.1 requests receive a `Host`
-header when absent and use the URI's path/query on the wire. The connector is
-responsible for scheme handling, including supplying TLS when appropriate.
-
-For keep-alive, use `client.connect(uri).await?` and repeatedly call
-`connection.send_request(request)`. With the `http2` feature, select
-`client.http_version(http_local::HttpVersion::Http2)`; owned response futures
-allow multiple outstanding requests on one connection.
-
-For already-connected I/O, use `Connection::http1(io)` or `Connection::http2(io)`.
-Drivers are spawned automatically and failures are logged. Client handles and
-response bodies follow Hyper's lifetime semantics: dropping a connection handle
-does not explicitly abort its driver, and HTTP/2 response streams can keep the
-transport alive. Consume or drop response bodies when they are no longer needed.
-Cleanup is asynchronous; the client provides no explicit `close()`/`abort()` API
-or cancel-and-join guarantee for Hyper's background tasks.
-
-The initial client does not provide pooling, redirects, retries or DNS/TLS policy.
-
-## Server
-
-The high-level server accepts `Stream<Item = Result<Io, AcceptError>>` and a
-cloneable Tower service. It pins incoming streams internally, so they need not
-be `Unpin`. An axum `Router` can be passed directly to `http_local::serve`:
-
-```rust,ignore
-http_local::serve(incoming, router)
-    .with_graceful_shutdown(shutdown)
-    .await?;
-```
-
-With the optional `axum` feature, `http_local::axum::serve` is a Router-specific
-entry point with the same lifecycle.
-
-- Like upstream axum, there is no default connection cap or forced drain deadline.
-- Graceful shutdown or incoming EOF drops the incoming stream, stops acceptance,
-  tells active HTTP connections to shut down gracefully, and joins their tasks.
-- `.with_shutdown_timeout(duration)` opts into a bounded drain. On expiry,
-  remaining tasks are cancelled and joined; `ServeError::ShutdownTimeout`
-  reports their count.
-- Cancelling the running server future aborts its owned connection tasks.
-- An incoming `Err` is terminal: existing connections are cancelled and joined
-  before `ServeError::Accept` is returned. Unlike axum's infallible listener,
-  this stream makes failure explicit; retry/backoff belongs in the backend.
-- Individual HTTP errors are logged and isolated. A panicking connection task
-  stops the server and cancels other tasks.
-- `.http1_half_close(true)` supports peers that finish requests with write EOF
-  and continue reading responses. It is disabled by default.
-
-HTTP upgrades/WebSockets are not supported in this initial extraction: hyper's
-upgrade I/O path requires `Send`.
-
-`serve_connection(io, service)` is a low-level escape hatch for adapters that own
-their accept/task lifecycle. The DPDK axum and tonic wrappers instead delegate
-to the tracked server: they now return `Result`, drain on shutdown and propagate
-terminal accept errors rather than retrying them indefinitely. DPDK's
-`TcpListener` implements the incoming connection-result stream directly.
-
-## Tonic gRPC
-
-Enable the `tonic` feature to use an existing HTTP/2 connection with generated
-tonic clients:
-
-```rust,ignore
-let connection = http_local::Connection::http2(io).await?;
-let channel = http_local::tonic::Channel::new(connection, endpoint)?;
-let mut client = GreeterClient::new(channel);
-let response = client.say_hello(request).await?;
-```
-
-The channel supplies the origin for tonic's path-only request URIs and delegates
-Tower readiness to hyper. It does not dial, perform TLS, or create another
-driver. Construction rejects HTTP/1 connections, missing origins, unsupported
-URI schemes and URI user information. `https` origins require the backend to
-supply TLS-connected I/O; the scheme alone does not enable encryption.
-
-`Channel` is worker-local and not `Clone`, matching the original DPDK channel.
-Its errors and response futures use the shared HTTP types. Tonic's own
-generated-handler, message and service bounds remain unchanged.
-Dropping the channel or generated client follows the same Hyper-style lifetime
-semantics; outstanding response streams are not forcibly aborted.
-
-For servers, pass `tonic::service::Routes` and incoming connection results:
-
-```rust,ignore
-http_local::tonic::serve(incoming, routes)
-    .with_graceful_shutdown(shutdown)
-    .await?;
-```
-
-This is the same tracked HTTP server and shutdown policy described above. OS
-thread bridges and tonic's native `transport` APIs remain backend-specific.
+Dialing, acceptance, reactors and DNS/TLS policy belong to the backend. No client
+pooling, redirects, retries or HTTP upgrades/WebSockets are provided.

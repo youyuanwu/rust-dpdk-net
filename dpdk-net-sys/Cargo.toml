@@ -8,6 +8,7 @@ documentation.workspace = true
 repository.workspace = true
 readme = "README.md"
 description = "DPDK ffi for dpdk-net"
+keywords = ["dpdk", "ffi", "bindings"]
 include = ["build.rs", "include/**", "src/**", "README.md", "LICENSE"]
 
 [lib]

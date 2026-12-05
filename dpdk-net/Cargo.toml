@@ -7,7 +7,8 @@ authors.workspace = true
 documentation.workspace = true
 repository.workspace = true
 description = "DPDK networking"
-readme = "../README.md"
+readme = "README.md"
+keywords = ["dpdk", "networking", "async", "tcp", "udp"]
 
 [dependencies]
 smoltcp.workspace = true

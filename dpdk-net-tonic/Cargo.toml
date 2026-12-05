@@ -6,6 +6,8 @@ authors.workspace = true
 documentation.workspace = true
 repository.workspace = true
 license.workspace = true
+readme = "README.md"
+keywords = ["dpdk", "grpc", "tonic", "axum", "http2"]
 
 [features]
 default = []

@@ -7,6 +7,7 @@ repository.workspace = true
 license.workspace = true
 description = "HTTP clients and servers for !Send transports, powered by Tokio local tasks"
 readme = "README.md"
+keywords = ["http", "async", "local-executor", "axum", "grpc"]
 
 [features]
 default = ["http1"]
