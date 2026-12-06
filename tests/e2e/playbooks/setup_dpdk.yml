@@ -13,12 +13,14 @@
         name:
           - dpdk
           - dpdk-dev
+          - libdpdk-dev
           - pkgconf
         state: present
         update_cache: true
 
     - name: Verify DPDK installation
       ansible.builtin.shell: |
+        set -eu
         echo "=== DPDK Package Info ==="
         dpkg-query -W -f='${Package} ${Version}\n' dpdk dpdk-dev libdpdk-dev
         test "$(pkg-config --modversion libdpdk | cut -d. -f1,2)" = "{{ dpdk_version }}"

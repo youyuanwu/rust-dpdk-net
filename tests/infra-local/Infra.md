@@ -132,7 +132,10 @@ cd tests/e2e
 ./run_tests.sh --local playbooks/hello_world.yml
 ```
 
-The `inventory_local.py` script dynamically discovers VM IPs from libvirt DHCP leases.
+The `inventory_local.py` script matches management NIC MAC addresses to libvirt
+DHCP leases and requires both VMs. CI waits for SSH and cloud-init completion, then
+reuses a validated inventory. See [e2e readiness](../e2e/README.md#local-kvm-inventory-and-readiness)
+for the manual readiness check.
 
 ## Prerequisites
 

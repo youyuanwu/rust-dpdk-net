@@ -45,6 +45,15 @@
       register: binary_info
       changed_when: false
 
+    - name: Verify server shared libraries
+      ansible.builtin.command:
+        argv: ["ldd", "{{ bench_server_remote }}"]
+      environment:
+        LC_ALL: C
+      register: server_libraries
+      changed_when: false
+      failed_when: server_libraries.rc != 0 or 'not found' in server_libraries.stdout
+
     - name: Display binary info
       ansible.builtin.debug:
         msg: "{{ binary_info.stdout_lines }}"
@@ -86,6 +95,15 @@
         {{ bench_client_remote }} --help | head -5
       register: client_info
       changed_when: false
+
+    - name: Verify client shared libraries
+      ansible.builtin.command:
+        argv: ["ldd", "{{ bench_client_remote }}"]
+      environment:
+        LC_ALL: C
+      register: client_libraries
+      changed_when: false
+      failed_when: client_libraries.rc != 0 or 'not found' in client_libraries.stdout
 
     - name: Display bench client info
       ansible.builtin.debug:
