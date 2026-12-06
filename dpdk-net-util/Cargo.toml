@@ -6,6 +6,7 @@ authors.workspace = true
 documentation.workspace = true
 repository.workspace = true
 license.workspace = true
+description = "Application utilities, HTTP clients, and TCP/UDP thread bridges for DPDK networking"
 readme = "README.md"
 keywords = ["dpdk", "async", "http", "runtime", "bridge"]
 

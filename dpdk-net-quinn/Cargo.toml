@@ -6,6 +6,7 @@ authors.workspace = true
 documentation.workspace = true
 repository.workspace = true
 license.workspace = true
+description = "Quinn QUIC integration over DPDK UDP sockets"
 readme = "README.md"
 keywords = ["dpdk", "quic", "quinn", "udp", "networking"]
 

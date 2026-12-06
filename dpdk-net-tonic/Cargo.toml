@@ -6,6 +6,7 @@ authors.workspace = true
 documentation.workspace = true
 repository.workspace = true
 license.workspace = true
+description = "Axum and tonic gRPC adapters for DPDK TCP sockets"
 readme = "README.md"
 keywords = ["dpdk", "grpc", "tonic", "axum", "http2"]
 
