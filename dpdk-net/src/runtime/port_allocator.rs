@@ -12,7 +12,16 @@ impl TcpPortAllocator {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn allocate(&mut self, occupied: impl IntoIterator<Item = u16>) -> Option<u16> {
+        self.allocate_matching(occupied, |_| true)
+    }
+
+    pub(super) fn allocate_matching(
+        &mut self,
+        occupied: impl IntoIterator<Item = u16>,
+        mut eligible: impl FnMut(u16) -> bool,
+    ) -> Option<u16> {
         // Snapshot once so exhaustion does not repeatedly scan the socket set.
         let mut used = [false; EPHEMERAL_PORT_COUNT];
         for port in occupied {
@@ -23,7 +32,7 @@ impl TcpPortAllocator {
         for _ in 0..EPHEMERAL_PORT_COUNT {
             let port = self.next;
             self.next = port.checked_add(1).unwrap_or(EPHEMERAL_PORT_START);
-            if !used[usize::from(port - EPHEMERAL_PORT_START)] {
+            if !used[usize::from(port - EPHEMERAL_PORT_START)] && eligible(port) {
                 return Some(port);
             }
         }

@@ -9,7 +9,7 @@ use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
 use dpdk_net::device::{
     ArpFanout, DpdkDevice, Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4TcpRss,
 };
-use dpdk_net::runtime::Reactor;
+use dpdk_net::runtime::{Reactor, ReactorHandle, TcpPortRegistry, TcpRssPolicy};
 
 use smoltcp::iface::{Config, Interface};
 use smoltcp::time::Instant;
@@ -18,11 +18,11 @@ use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::runtime::Builder;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Default headroom reserved at the front of each mbuf
 const DEFAULT_MBUF_HEADROOM: usize = 128;
@@ -47,6 +47,7 @@ struct PreparedWorkers {
     gateway: Ipv4Address,
     lcores: Vec<Lcore>,
     fragments: Option<FragmentSetup>,
+    tcp_rss: Option<TcpRssPolicy>,
 }
 
 struct WorkerSetup {
@@ -55,15 +56,47 @@ struct WorkerSetup {
     mac: EthernetAddress,
     ip: Ipv4Address,
     gateway: Ipv4Address,
-    coordinated: bool,
-    remaining: AtomicUsize,
+    remaining_applications: AtomicUsize,
+    remaining_workers: AtomicUsize,
+    tcp: Option<TcpSetup>,
+    failed: AtomicBool,
+    failure: Mutex<Option<String>>,
 }
 
-struct WorkerCompletion<'a>(&'a AtomicUsize);
+struct TcpSetup {
+    ports: TcpPortRegistry,
+    rss: TcpRssPolicy,
+}
 
-impl Drop for WorkerCompletion<'_> {
+impl WorkerSetup {
+    fn drained(&self) -> bool {
+        self.remaining_workers.load(Ordering::Acquire) == 0
+    }
+
+    fn fail(&self, message: String) {
+        let mut failure = self.failure.lock().expect("Worker failure lock poisoned");
+        error!(%message, "Application worker group failed");
+        match &mut *failure {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(&message);
+            }
+            None => *failure = Some(message),
+        }
+        self.failed.store(true, Ordering::Release);
+        if let Some(tcp) = &self.tcp {
+            tcp.ports.close();
+        }
+    }
+}
+
+struct WorkerSocketScope(ReactorHandle);
+
+impl Drop for WorkerSocketScope {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if !self.0.is_shutdown() || self.0.cleanup_pending() || self.0.socket_count() != 0 {
+            self.0.abort_sockets();
+        }
     }
 }
 
@@ -74,31 +107,7 @@ impl Drop for WorkerCompletion<'_> {
 /// - Each lcore gets its own RX/TX queue
 /// - Queue count equals lcore count
 ///
-/// # Example
-///
-/// ```ignore
-/// use dpdk_net::api::rte::eal::EalBuilder;
-/// use dpdk_net_util::DpdkApp;
-/// use dpdk_net::socket::TcpListener;
-/// use smoltcp::wire::Ipv4Address;
-///
-/// fn main() {
-///     let _eal = EalBuilder::new()
-///         .core_list("0-3")
-///         .allow("0000:00:04.0")
-///         .init()
-///         .expect("EAL init failed");
-///     
-///     DpdkApp::new()
-///         .eth_dev(0)
-///         .ip(Ipv4Address::new(10, 0, 0, 10))
-///         .gateway(Ipv4Address::new(10, 0, 0, 1))
-///         .run(|ctx| async move {
-///             let listener = TcpListener::bind(&ctx.reactor, 8080, 4096, 4096).unwrap();
-///             // ... serve until done, then return
-///         });
-/// }
-/// ```
+/// See the crate-level examples for EAL initialization and application setup.
 pub struct DpdkApp {
     port_id: u16,
     ip_addr: Option<Ipv4Address>,
@@ -106,6 +115,7 @@ pub struct DpdkApp {
     mbufs_per_queue: u32,
     rx_desc: u16,
     tx_desc: u16,
+    tcp_active_open_rss: bool,
 }
 
 impl Default for DpdkApp {
@@ -124,6 +134,7 @@ impl DpdkApp {
             mbufs_per_queue: 8192,
             rx_desc: 1024,
             tx_desc: 1024,
+            tcp_active_open_rss: false,
         }
     }
 
@@ -158,10 +169,25 @@ impl DpdkApp {
         self
     }
 
+    /// Opt in to IPv4 TCP active opens on the qualified QEMU/virtio RSS profile.
+    ///
+    /// Requires QEMU in-process RSS, no overriding receive rules, and stable
+    /// configuration. Unsupported/unreadable profiles fail before worker launch.
+    /// Single-queue operation needs no RSS policy and keeps its existing behavior.
+    pub fn tcp_active_open_rss(mut self) -> Self {
+        self.tcp_active_open_rss = true;
+        self
+    }
+
     /// Run the application.
     ///
     /// Launches work on all worker lcores and runs queue 0 on the main lcore.
-    /// Blocks until all worker closures return.
+    /// Callback completion leaves its local tasks and sockets active until all
+    /// callbacks finish. Group shutdown then cancels tasks and closes leftovers.
+    /// Await application work that must finish gracefully before returning.
+    /// Drop all socket handles before shutdown; escaped sockets fail the group.
+    /// Reactors keep polling until every worker's socket and TX cleanup finishes.
+    /// There is no cleanup timeout; normal TCP timers still apply.
     ///
     /// # Arguments
     ///
@@ -208,6 +234,10 @@ impl DpdkApp {
             .info()
             .expect("Failed to get device info");
         let reta_size = dev_info.reta_size as usize;
+        let rss_active = self.tcp_active_open_rss && num_queues > 1;
+        if rss_active && reta_size == 0 {
+            panic!("TCP active opens require a qualified RSS-capable device");
+        }
 
         // Create mempool
         let total_mbufs = self.mbufs_per_queue * num_queues as u32;
@@ -220,7 +250,11 @@ impl DpdkApp {
         );
 
         // Configure ethernet device with RSS if supported
-        let eth_conf = if reta_size > 0 && num_queues > 1 {
+        let eth_conf = if rss_active {
+            let mut conf = EthConf::new().rss_with_hash(rss_hf::NONFRAG_IPV4_TCP);
+            conf.rss_key = Some(dpdk_net::api::rte::eth::RSS_KEY_40.to_vec());
+            conf
+        } else if reta_size > 0 && num_queues > 1 {
             info!(reta_size, "Enabling RSS for multi-queue");
             EthConf::new().rss_with_hash(rss_hf::NONFRAG_IPV4_TCP | rss_hf::NONFRAG_IPV6_TCP)
         } else {
@@ -232,45 +266,68 @@ impl DpdkApp {
             EthConf::new()
         };
 
-        let eth_dev = EthDevBuilder::new(self.port_id)
+        let mut builder = EthDevBuilder::new(self.port_id)
             .eth_conf(eth_conf)
             .nb_rx_queues(num_queues as u16)
             .nb_tx_queues(num_queues as u16)
             .rx_queue_conf(RxQueueConf::new().nb_desc(self.rx_desc))
-            .tx_queue_conf(TxQueueConf::new().nb_desc(self.tx_desc))
+            .tx_queue_conf(TxQueueConf::new().nb_desc(self.tx_desc));
+        if rss_active {
+            builder = builder.strict_rss();
+        }
+        let eth_dev = builder
             .build(&mempool)
             .expect("Failed to configure ethernet device");
 
-        // Get MAC address
-        let mac = eth_dev.mac_addr().expect("Failed to get MAC address");
-        let mac_addr = EthernetAddress(mac.addr_bytes);
+        let result = (|| -> dpdk_net::Result<()> {
+            let mac = eth_dev.mac_addr()?;
+            let mac_addr = EthernetAddress(mac.addr_bytes);
 
-        info!(
-            mac = ?mac_addr,
-            ip = %ip_addr,
-            %gateway,
-            queues = num_queues,
-            "Ethernet device configured"
-        );
+            info!(
+                mac = ?mac_addr,
+                ip = %ip_addr,
+                %gateway,
+                queues = num_queues,
+                "Ethernet device configured"
+            );
 
-        Self::run_prepared(
-            PreparedWorkers {
-                port_id: self.port_id,
-                pool: mempool.clone(),
-                mac: mac_addr,
-                ip: ip_addr,
-                gateway,
-                lcores,
-                fragments: None,
-            },
-            server,
-        )
-        .expect("Failed to prepare application workers");
+            Self::run_prepared(
+                PreparedWorkers {
+                    port_id: self.port_id,
+                    pool: mempool.clone(),
+                    mac: mac_addr,
+                    ip: ip_addr,
+                    gateway,
+                    lcores,
+                    fragments: None,
+                    tcp_rss: if rss_active {
+                        Some(TcpRssPolicy::query(
+                            self.port_id,
+                            ip_addr,
+                            u16::try_from(num_queues)?,
+                        )?)
+                    } else {
+                        None
+                    },
+                },
+                server,
+            )
+        })();
 
         info!("All workers finished, cleaning up");
-        let _ = eth_dev.stop();
-        let _ = eth_dev.close();
+        let stopped = eth_dev.stop();
+        let closed = eth_dev.close();
+        if let Err(cause) = stopped {
+            error!(%cause, "Failed to stop application device");
+        }
+        if let Err(cause) = closed {
+            error!(%cause, "Failed to close application device");
+        }
         drop(mempool);
+        result
+            .and(stopped.map_err(Into::into))
+            .and(closed.map_err(Into::into))
+            .expect("DPDK application failed");
         info!("DpdkApp shutdown complete");
     }
 
@@ -304,15 +361,32 @@ impl DpdkApp {
         } else {
             (0..num_queues).map(|_| None).collect()
         };
-        let coordinated = fragment_endpoints.iter().any(Option::is_some);
+        let tcp = if let Some(policy) = prepared.tcp_rss {
+            if policy.domain() != (prepared.port_id, prepared.ip, u16::try_from(num_queues)?) {
+                return Err("TCP RSS policy does not match application workers".into());
+            }
+            Some(TcpSetup {
+                ports: TcpPortRegistry::new(
+                    prepared.port_id,
+                    prepared.ip,
+                    u16::try_from(num_queues)?,
+                )?,
+                rss: policy,
+            })
+        } else {
+            None
+        };
         let setup = Arc::new(WorkerSetup {
             port_id: prepared.port_id,
             pool: prepared.pool,
             mac: prepared.mac,
             ip: prepared.ip,
             gateway: prepared.gateway,
-            coordinated,
-            remaining: AtomicUsize::new(num_queues),
+            remaining_applications: AtomicUsize::new(num_queues),
+            remaining_workers: AtomicUsize::new(num_queues),
+            tcp,
+            failed: AtomicBool::new(false),
+            failure: Mutex::new(None),
         });
         let arp_endpoints = if num_queues > 1 {
             info!("Multi-queue mode: distributing ARP replies from queue zero");
@@ -326,10 +400,8 @@ impl DpdkApp {
         let server = Arc::new(server);
 
         // Launch on worker lcores (all except main)
-        let _main_lcore = Lcore::main();
-        let mut main_queue_id = 0u16;
-        let mut main_arp_endpoint = None;
-        let mut main_fragment_endpoint = None;
+        let mut main = None;
+        let mut launched = Vec::new();
 
         for (((queue_id, lcore), arp_endpoint), fragment_endpoint) in prepared
             .lcores
@@ -339,58 +411,87 @@ impl DpdkApp {
             .zip(fragment_endpoints)
         {
             if lcore.is_main() {
-                main_queue_id = queue_id as u16;
-                main_arp_endpoint = arp_endpoint;
-                main_fragment_endpoint = fragment_endpoint;
+                main = Some((queue_id as u16, arp_endpoint, fragment_endpoint));
                 continue; // Run on main thread after launching workers
             }
 
-            let setup = setup.clone();
+            let worker_setup = setup.clone();
             let server = server.clone();
             let queue_id = queue_id as u16;
 
-            lcore
-                .launch(move || {
-                    Self::run_worker(queue_id, arp_endpoint, fragment_endpoint, setup, server);
-                    0
-                })
-                .expect("Failed to launch on worker lcore");
+            let launch = lcore.launch(move || {
+                Self::run_worker(
+                    queue_id,
+                    arp_endpoint,
+                    fragment_endpoint,
+                    worker_setup,
+                    server,
+                )
+            });
+            if let Err(cause) = launch {
+                // Other launched workers must be cancelled before returning.
+                setup.fail(cause.to_string());
+                break;
+            }
+            launched.push(*lcore);
         }
 
         // Run main queue on main lcore
-        Self::run_worker(
-            main_queue_id,
-            main_arp_endpoint,
-            main_fragment_endpoint,
-            setup,
-            server,
-        );
+        if !setup.failed.load(Ordering::Acquire) {
+            let (queue, arp, fragments) =
+                main.expect("Main lcore is missing from the worker group");
+            Self::run_worker(queue, arp, fragments, setup.clone(), server);
+        }
 
-        // Wait for all workers to finish
-        Lcore::wait_all_workers();
+        for lcore in launched {
+            lcore.wait();
+        }
 
-        Ok(())
+        let failure = setup
+            .failure
+            .lock()
+            .expect("Worker failure lock poisoned")
+            .take();
+        match failure {
+            Some(message) => Err(message.into()),
+            None => Ok(()),
+        }
     }
 
-    /// Run a single worker on the current lcore.
     fn run_worker<F, Fut>(
-        queue_id: u16,
-        arp_endpoint: Option<ArpFanout>,
-        fragment_endpoint: Option<Ipv4FragmentDispatch>,
+        queue: u16,
+        arp: Option<ArpFanout>,
+        fragments: Option<Ipv4FragmentDispatch>,
         setup: Arc<WorkerSetup>,
         server: Arc<F>,
-    ) where
+    ) -> i32
+    where
         F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + 'static,
     {
-        let lcore = Lcore::current().expect("Not running on an lcore");
-        debug!(
-            queue_id,
-            lcore_id = lcore.id(),
-            socket_id = lcore.socket_id(),
-            "Worker starting"
-        );
+        // A Rust panic must never unwind across DPDK's C lcore callback.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::run_local_worker(queue, arp, fragments, setup.clone(), server)
+        }));
+        if let Err(payload) = result {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("non-string panic payload");
+            setup.fail(format!("Worker {queue} panicked: {message}"));
+            -1
+        } else {
+            0
+        }
+    }
 
+    fn prepare_reactor(
+        queue_id: u16,
+        arp_endpoint: Option<ArpFanout>,
+        fragment_endpoint: Option<Ipv4FragmentDispatch>,
+        setup: &WorkerSetup,
+    ) -> Reactor<DpdkDevice> {
         // Create DPDK device for this queue
         let rxq = RxQueue::new(setup.port_id, queue_id);
         let txq = TxQueue::new(setup.port_id, queue_id);
@@ -426,45 +527,105 @@ impl DpdkApp {
             .add_default_ipv4_route(setup.gateway)
             .unwrap();
 
-        // Create tokio runtime
-        let rt = Builder::new_current_thread().build().unwrap();
-        let local = tokio::task::LocalSet::new();
+        if let Some(tcp) = &setup.tcp {
+            Reactor::new_with_tcp_ports(device, iface, tcp.ports.clone())
+                .expect("Failed to attach TCP port registry")
+                .with_tcp_rss(tcp.rss.clone())
+                .expect("Failed to attach TCP RSS policy")
+        } else {
+            Reactor::new(device, iface)
+        }
+    }
 
-        local.block_on(&rt, async {
-            // Create reactor
-            let reactor = Reactor::new(device, iface);
-            let handle = reactor.handle();
-
-            // Reactor cancel flag
-            let reactor_cancel = Rc::new(Cell::new(false));
-            let reactor_cancel_clone = reactor_cancel.clone();
-
-            // Spawn reactor
-            let reactor_task = tokio::task::spawn_local(async move {
-                reactor.run(reactor_cancel_clone).await;
-            });
-
-            // Create worker context
-            let ctx = WorkerContext {
-                lcore,
-                queue_id,
-                socket_id: lcore.socket_id(),
-                reactor: handle,
-            };
-
-            // Run user's server/client
-            let completion = WorkerCompletion(&setup.remaining);
-            server(ctx).await;
-            drop(completion);
-            if setup.coordinated {
-                while setup.remaining.load(Ordering::Acquire) != 0 {
+    fn run_local_worker<F, Fut>(
+        queue_id: u16,
+        arp: Option<ArpFanout>,
+        fragments: Option<Ipv4FragmentDispatch>,
+        setup: Arc<WorkerSetup>,
+        server: Arc<F>,
+    ) where
+        F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        let lcore = Lcore::current().expect("Not running on an lcore");
+        debug!(queue_id, lcore_id = lcore.id(), "Worker starting");
+        let reactor = Self::prepare_reactor(queue_id, arp, fragments, &setup);
+        let handle = reactor.handle();
+        let cancel = Rc::new(Cell::new(false));
+        let mut polling = Box::pin(reactor.run(cancel.clone()));
+        let ctx = WorkerContext {
+            lcore,
+            queue_id,
+            socket_id: lcore.socket_id(),
+            reactor: handle.clone(),
+        };
+        let rt = Builder::new_current_thread()
+            .build()
+            .expect("Failed to create worker runtime");
+        rt.block_on(async {
+            let work = async {
+                let sockets = WorkerSocketScope(handle.clone());
+                let app = tokio::task::LocalSet::new();
+                app.run_until(async {
+                    server(ctx).await;
+                    setup.remaining_applications.fetch_sub(1, Ordering::AcqRel);
+                    while setup.remaining_applications.load(Ordering::Acquire) != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+                drop(app);
+                handle.shutdown_sockets();
+                while handle.cleanup_pending() {
                     tokio::task::yield_now().await;
                 }
+                let retained = handle.socket_count();
+                if retained != 0 {
+                    setup.fail(format!(
+                        "Worker {queue_id} retained {retained} sockets after local task cancellation"
+                    ));
+                    return;
+                }
+                drop(sockets);
+                setup.remaining_workers.fetch_sub(1, Ordering::AcqRel);
+                while !setup.drained() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let mut reactor_finished = false;
+            tokio::select! {
+                _ = work => {}
+                _ = &mut polling => {
+                    reactor_finished = true;
+                    if !setup.drained() {
+                        let reason = if handle.tcp_group_closed() {
+                            "closed TCP group admission"
+                        } else {
+                            "reactor exited unexpectedly"
+                        };
+                        setup.fail(format!("Worker {queue_id} {reason}"));
+                    }
+                }
+                _ = async {
+                    while !setup.failed.load(Ordering::Acquire) && !handle.tcp_group_closed() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {
+                    if setup.failed.load(Ordering::Acquire) || !setup.drained() {
+                        setup.fail(format!("Worker {queue_id} cancelled after group failure"));
+                    }
+                }
             }
-
-            // Signal reactor to stop
-            reactor_cancel.set(true);
-            reactor_task.await.expect("Application reactor task failed");
+            if setup.failed.load(Ordering::Acquire)
+                || !handle.is_shutdown()
+                || handle.cleanup_pending()
+            {
+                handle.abort_sockets();
+            }
+            cancel.set(true);
+            if !reactor_finished {
+                polling.await;
+            }
         });
 
         debug!(queue_id, "Worker finished");

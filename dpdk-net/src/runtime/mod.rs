@@ -50,5 +50,10 @@
 
 mod port_allocator;
 mod reactor;
+mod tcp_ports;
+mod tcp_rss;
 
 pub use reactor::{Reactor, ReactorHandle, ReactorInner};
+pub use tcp_ports::TcpPortRegistry;
+pub(crate) use tcp_ports::{TcpPortLease, TcpWorkerLease};
+pub use tcp_rss::TcpRssPolicy;

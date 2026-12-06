@@ -662,6 +662,7 @@ pub struct EthDevBuilder {
     rx_queue_conf: RxQueueConf,
     tx_queue_conf: TxQueueConf,
     promiscuous: bool,
+    strict_rss: bool,
 }
 
 impl EthDevBuilder {
@@ -675,6 +676,7 @@ impl EthDevBuilder {
             rx_queue_conf: RxQueueConf::default(),
             tx_queue_conf: TxQueueConf::default(),
             promiscuous: false,
+            strict_rss: false,
         }
     }
 
@@ -714,6 +716,12 @@ impl EthDevBuilder {
         self
     }
 
+    /// Fail and clean up startup if any requested RSS operation fails.
+    pub fn strict_rss(mut self) -> Self {
+        self.strict_rss = true;
+        self
+    }
+
     /// Build and start the device
     ///
     /// This will:
@@ -726,53 +734,70 @@ impl EthDevBuilder {
     /// 7. Start the device
     pub fn build(self, mempool: &MemPool) -> Result<EthDev> {
         let dev = EthDev::new(self.port_id);
+        let result = (|| {
+            // Configure device
+            dev.configure(self.nb_rx_queues, self.nb_tx_queues, &self.eth_conf)?;
 
-        // Configure device
-        dev.configure(self.nb_rx_queues, self.nb_tx_queues, &self.eth_conf)?;
-
-        // Setup RX queues
-        for q in 0..self.nb_rx_queues {
-            dev.rx_queue_setup(q, mempool, &self.rx_queue_conf)?;
-        }
-
-        // Setup TX queues
-        for q in 0..self.nb_tx_queues {
-            dev.tx_queue_setup(q, &self.tx_queue_conf)?;
-        }
-
-        // Configure RSS for multi-queue
-        if self.nb_rx_queues > 1 {
-            // Configure RETA before starting
-            match dev.configure_rss_reta(self.nb_rx_queues) {
-                Ok(()) => debug!(nb_rx_queues = self.nb_rx_queues, "RSS RETA configured"),
-                Err(e) => {
-                    warn!(error = %e, "Failed to configure RSS RETA (driver may not support it)")
-                }
+            // Setup RX queues
+            for q in 0..self.nb_rx_queues {
+                dev.rx_queue_setup(q, mempool, &self.rx_queue_conf)?;
             }
 
-            // Explicitly update RSS hash configuration to ensure it's applied
-            // Use the same rss_hf from eth_conf, or default to IP-based hashing
-            let rss_hf = self.eth_conf.rss_hf;
-            if rss_hf != 0 {
-                // Use Microsoft RSS key for Azure NICs
-                match dev.update_rss_hash(rss_hf, Some(&RSS_KEY_40)) {
-                    Ok(()) => debug!(rss_hf = format!("{:#x}", rss_hf), "RSS hash updated"),
+            // Setup TX queues
+            for q in 0..self.nb_tx_queues {
+                dev.tx_queue_setup(q, &self.tx_queue_conf)?;
+            }
+
+            // Configure RSS for multi-queue
+            if self.nb_rx_queues > 1 {
+                // Configure RETA before starting
+                match dev.configure_rss_reta(self.nb_rx_queues) {
+                    Ok(()) => debug!(nb_rx_queues = self.nb_rx_queues, "RSS RETA configured"),
+                    Err(e) if self.strict_rss => return Err(e),
                     Err(e) => {
-                        warn!(error = %e, rss_hf = format!("{:#x}", rss_hf), "Failed to update RSS hash")
+                        warn!(error = %e, "Failed to configure RSS RETA (driver may not support it)")
+                    }
+                }
+
+                // Explicitly update RSS hash configuration to ensure it's applied
+                // Use the same rss_hf from eth_conf, or default to IP-based hashing
+                let rss_hf = self.eth_conf.rss_hf;
+                if rss_hf != 0 {
+                    // Use Microsoft RSS key for Azure NICs
+                    let key = if self.strict_rss {
+                        self.eth_conf.rss_key.as_deref().unwrap_or(&RSS_KEY_40)
+                    } else {
+                        &RSS_KEY_40
+                    };
+                    match dev.update_rss_hash(rss_hf, Some(key)) {
+                        Ok(()) => debug!(rss_hf = format!("{:#x}", rss_hf), "RSS hash updated"),
+                        Err(e) if self.strict_rss => return Err(e),
+                        Err(e) => {
+                            warn!(error = %e, rss_hf = format!("{:#x}", rss_hf), "Failed to update RSS hash")
+                        }
                     }
                 }
             }
+
+            // Enable promiscuous mode if requested
+            if self.promiscuous {
+                dev.promiscuous_enable()?;
+            }
+
+            // Start the device
+            dev.start()?;
+
+            Ok(())
+        })();
+        if self.strict_rss && result.is_err() {
+            if let Err(error) = dev.stop() {
+                warn!(port = self.port_id, %error, "Failed to stop device after RSS startup failure");
+            }
+            if let Err(error) = dev.close() {
+                warn!(port = self.port_id, %error, "Failed to close device after RSS startup failure");
+            }
         }
-
-        // Enable promiscuous mode if requested
-        if self.promiscuous {
-            dev.promiscuous_enable()?;
-        }
-
-        // Start the device
-        dev.start()?;
-
-        Ok(dev)
+        result.map(|()| dev)
     }
 }
 

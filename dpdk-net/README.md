@@ -45,5 +45,6 @@ async fn connect(reactor: &ReactorHandle) -> std::io::Result<TcpStream> {
 
 For HTTP/gRPC, use [http-local](../http-local/README.md) or the
 [DPDK adapters](../dpdk-net-tonic/README.md).
-Multi-queue TCP listeners are supported; multi-queue active opens currently
-return `ConnectError::Unsupported`. See [limitations](../docs/Limitations.md).
+Multi-queue TCP listeners are supported. Active opens require shared TCP
+ownership and an explicit, qualified RSS policy; unconfigured reactors return
+`ConnectError::Unsupported`. See the [active-open design](../docs/Design/TcpActiveOpen.md).

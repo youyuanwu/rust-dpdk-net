@@ -5,12 +5,13 @@
 
 use crate::device::DpdkDevice;
 
-use super::port_allocator::TcpPortAllocator;
+use super::{TcpPortLease, TcpPortRegistry, TcpRssPolicy, TcpWorkerLease};
 
 use smoltcp::iface::{Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::Device;
 use smoltcp::time::Instant;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -56,8 +57,13 @@ pub struct ReactorInner<D: Device> {
     pub device: D,
     pub iface: Interface,
     pub sockets: SocketSet<'static>,
-    /// Search cursor only; port ownership comes from this reactor's socket set.
-    tcp_port_allocator: TcpPortAllocator,
+    pub(crate) tcp_ports: TcpPortRegistry,
+    pub(crate) tcp_queue: u16,
+    pub(crate) tcp_rss: Option<TcpRssPolicy>,
+    _tcp_worker: Option<TcpWorkerLease>,
+    tcp_leases: HashMap<SocketHandle, Rc<TcpPortLease>>,
+    pub(crate) socket_scope_closed: bool,
+    stopped: bool,
     /// Dropped TCP sockets awaiting close, TIME_WAIT expiry, or reset dispatch.
     pub(crate) orphaned_closing: Vec<SocketHandle>,
 }
@@ -66,7 +72,7 @@ impl<D: Device> ReactorInner<D> {
     /// Retained tuples own their ports even in Closed (pending RST) or TIME_WAIT.
     /// Closed accepted sockets keep stale listen metadata, so only Listen state
     /// may reserve a port without a connection tuple.
-    fn tcp_ports(sockets: &SocketSet<'_>) -> impl Iterator<Item = u16> {
+    pub(crate) fn tcp_ports(sockets: &SocketSet<'_>) -> impl Iterator<Item = u16> {
         sockets.iter().filter_map(|(_, socket)| {
             let smoltcp::socket::Socket::Tcp(socket) = socket else {
                 return None;
@@ -85,9 +91,37 @@ impl<D: Device> ReactorInner<D> {
         Self::tcp_ports(&self.sockets).any(|used| used == port)
     }
 
-    pub(crate) fn allocate_tcp_port(&mut self) -> Option<u16> {
-        self.tcp_port_allocator
-            .allocate(Self::tcp_ports(&self.sockets))
+    pub(crate) fn add_tcp_socket(
+        &mut self,
+        socket: smoltcp::socket::tcp::Socket<'static>,
+        lease: Rc<TcpPortLease>,
+    ) -> SocketHandle {
+        let handle = self.sockets.add(socket);
+        self.tcp_leases.insert(handle, lease);
+        handle
+    }
+
+    fn remove_tcp_socket(&mut self, handle: SocketHandle) {
+        self.sockets.remove(handle);
+        self.tcp_leases.remove(&handle);
+    }
+
+    fn close_tcp_socket(socket: &mut smoltcp::socket::tcp::Socket<'_>, abort: bool) {
+        use smoltcp::socket::tcp::State;
+
+        if abort
+            || !matches!(
+                socket.state(),
+                State::Closed
+                    | State::TimeWait
+                    | State::FinWait1
+                    | State::FinWait2
+                    | State::Closing
+                    | State::LastAck
+            )
+        {
+            socket.abort();
+        }
     }
 
     /// Keep graceful close and TIME_WAIT running after the stream is dropped.
@@ -95,23 +129,47 @@ impl<D: Device> ReactorInner<D> {
     pub(crate) fn retire_tcp_socket(&mut self, handle: SocketHandle) {
         use smoltcp::socket::tcp::{Socket, State};
 
-        let socket = self.sockets.get_mut::<Socket>(handle);
-        if socket.state() == State::Closed && socket.local_endpoint().is_none() {
-            self.sockets.remove(handle);
+        if self.orphaned_closing.contains(&handle) {
             return;
         }
-        if !matches!(
-            socket.state(),
-            State::Closed
-                | State::TimeWait
-                | State::FinWait1
-                | State::FinWait2
-                | State::Closing
-                | State::LastAck
-        ) {
-            socket.abort();
+        if self.stopped {
+            self.remove_tcp_socket(handle);
+            return;
+        }
+        let socket = self.sockets.get_mut::<Socket>(handle);
+        if socket.state() == State::Closed && socket.local_endpoint().is_none() {
+            self.remove_tcp_socket(handle);
+            return;
+        }
+        Self::close_tcp_socket(socket, false);
+        if socket.state() == State::Closed && socket.local_endpoint().is_none() {
+            self.remove_tcp_socket(handle);
+            return;
         }
         self.orphaned_closing.push(handle);
+    }
+
+    fn shutdown_sockets(&mut self, abort: bool) {
+        self.socket_scope_closed = true;
+        if abort {
+            self.tcp_ports.close();
+        }
+        for (_, socket) in self.sockets.iter_mut() {
+            match socket {
+                smoltcp::socket::Socket::Tcp(socket) => Self::close_tcp_socket(socket, abort),
+                smoltcp::socket::Socket::Udp(socket) => socket.close(),
+            }
+        }
+        if abort {
+            for handle in std::mem::take(&mut self.orphaned_closing) {
+                self.remove_tcp_socket(handle);
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.shutdown_sockets(true);
     }
 
     /// Process one incoming packet (bounded work).
@@ -142,16 +200,20 @@ impl<D: Device> ReactorInner<D> {
     fn cleanup_orphaned(&mut self) {
         use smoltcp::socket::tcp::State;
 
+        let mut retired = Vec::new();
         self.orphaned_closing.retain(|&handle| {
             let socket = self.sockets.get::<smoltcp::socket::tcp::Socket>(handle);
             // Closed can still have an RST pending; TIME_WAIT still owns its tuple.
             if socket.state() == State::Closed && socket.local_endpoint().is_none() {
-                self.sockets.remove(handle);
+                retired.push(handle);
                 false
             } else {
                 true
             }
         });
+        for handle in retired {
+            self.remove_tcp_socket(handle);
+        }
     }
 }
 
@@ -170,15 +232,70 @@ impl Reactor<DpdkDevice> {
     /// `smoltcp::time::Instant::from(std::time::Instant::now())` so its timers
     /// use the same monotonic clock as reactor polling.
     pub fn new(device: DpdkDevice, iface: Interface) -> Self {
+        Self::create(device, iface, TcpPortRegistry::standalone(), None)
+    }
+
+    fn create(
+        device: DpdkDevice,
+        iface: Interface,
+        tcp_ports: TcpPortRegistry,
+        tcp_worker: Option<TcpWorkerLease>,
+    ) -> Self {
+        let (_, tcp_queue) = device.tcp_queue();
         Self {
             inner: Rc::new(RefCell::new(ReactorInner {
                 device,
                 iface,
                 sockets: SocketSet::new(vec![]),
-                tcp_port_allocator: TcpPortAllocator::new(),
+                tcp_ports,
+                tcp_queue,
+                tcp_rss: None,
+                _tcp_worker: tcp_worker,
+                tcp_leases: HashMap::new(),
+                socket_scope_closed: false,
+                stopped: false,
                 orphaned_closing: Vec::new(),
             })),
         }
+    }
+
+    /// Construct a reactor sharing TCP ownership with the other queues.
+    /// Each queue may attach once; a dropped owner permanently closes the group.
+    pub fn new_with_tcp_ports(
+        device: DpdkDevice,
+        iface: Interface,
+        ports: TcpPortRegistry,
+    ) -> crate::api::Result<Self> {
+        let (port, queue) = device.tcp_queue();
+        let (_, address, _) = ports.domain().ok_or(crate::api::Errno::EINVAL)?;
+        if !iface
+            .ip_addrs()
+            .iter()
+            .any(|cidr| cidr.address() == address.into())
+        {
+            return Err(crate::api::Errno::EINVAL);
+        }
+        let worker = ports.attach(port, queue)?;
+        Ok(Self::create(device, iface, ports, Some(worker)))
+    }
+
+    /// Configure verified reverse-flow RSS once, before creating TCP sockets.
+    pub fn with_tcp_rss(self, policy: TcpRssPolicy) -> crate::api::Result<Self> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.tcp_rss.is_some()
+            || inner.sockets.iter().next().is_some()
+            || inner.tcp_ports.domain() != Some(policy.domain())
+            || inner.iface.ip_addrs().len() != 1
+        {
+            return Err(crate::api::Errno::EINVAL);
+        }
+        policy.check_unchanged().map_err(|error| match error {
+            crate::socket::ConnectError::Device(cause) => cause,
+            _ => crate::api::Errno::EOPNOTSUPP,
+        })?;
+        inner.tcp_rss = Some(policy);
+        drop(inner);
+        Ok(self)
     }
 
     /// Get a handle to the reactor's inner state (for creating sockets)
@@ -254,6 +371,9 @@ impl Reactor<DpdkDevice> {
     /// ```
     pub async fn run_with_batch_size(self, batch_size: usize, cancel: Rc<Cell<bool>>) {
         while !cancel.get() {
+            if self.inner.borrow().tcp_ports.is_closed() {
+                break;
+            }
             let timestamp = Instant::from(std::time::Instant::now());
             let mut packets_processed = 0;
 
@@ -281,6 +401,7 @@ impl Reactor<DpdkDevice> {
             {
                 let mut inner = self.inner.borrow_mut();
                 inner.poll_egress(timestamp);
+                inner.device.flush_tx();
             }
 
             // Egress may release reset tuples or expire TIME_WAIT; blocked sends remain owned.
@@ -296,6 +417,12 @@ impl Reactor<DpdkDevice> {
     }
 }
 
+impl<D: Device> Drop for Reactor<D> {
+    fn drop(&mut self) {
+        self.inner.borrow_mut().stop();
+    }
+}
+
 /// Handle to the reactor for creating sockets
 #[derive(Clone)]
 pub struct ReactorHandle {
@@ -303,6 +430,52 @@ pub struct ReactorHandle {
 }
 
 impl ReactorHandle {
+    /// End this reactor's socket scope. New socket operations are rejected.
+    ///
+    /// Open TCP sockets are reset; already-closing TCP sockets retain their
+    /// FIN/TIME_WAIT lifecycle. Keep polling until [`Self::cleanup_pending`]
+    /// becomes false. UDP sockets are closed and their queued datagrams discarded.
+    /// Handle-owned entries remain until their socket handles are dropped.
+    pub fn shutdown_sockets(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.shutdown_sockets(false);
+    }
+
+    /// Reclaim abandoned socket/packet state after a fatal worker failure.
+    ///
+    /// Closes the shared TCP group permanently; no wire-close is guaranteed.
+    /// Handle-owned entries remain until their socket handles are dropped.
+    pub fn abort_sockets(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.stop();
+        inner.device.discard_pending_packets();
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.inner.borrow().socket_scope_closed
+    }
+
+    /// Number of handle-owned and abandoned sockets still retained.
+    pub fn socket_count(&self) -> usize {
+        self.inner.borrow().sockets.iter().count()
+    }
+
+    /// Whether abandoned sockets or buffered TX still need reactor polling.
+    ///
+    /// Handle-owned entries are not pending cleanup until their handles are dropped.
+    pub fn cleanup_pending(&self) -> bool {
+        let inner = self.inner.borrow();
+        !inner.orphaned_closing.is_empty() || inner.device.has_pending_tx()
+    }
+
+    /// Whether dropped TCP sockets still need reset/close/TIME_WAIT polling.
+    pub fn tcp_cleanup_pending(&self) -> bool {
+        !self.inner.borrow().orphaned_closing.is_empty()
+    }
+
+    pub fn tcp_group_closed(&self) -> bool {
+        self.inner.borrow().tcp_ports.is_closed()
+    }
     /// Get the first IP address assigned to this reactor's network interface.
     ///
     /// Returns `None` if no IP addresses are configured on the interface.
@@ -397,12 +570,23 @@ mod tests {
             let mut sockets = SocketSet::new(vec![]);
             let client = sockets.add(client);
             let server = sockets.add(server);
+            let ports = TcpPortRegistry::new(0, Ipv4Address::new(192, 0, 2, 1), 2).unwrap();
+            let leases = HashMap::from([
+                (client, ports.connect(0, LOCAL_PORT, [], |_| true).unwrap()),
+                (server, ports.listen(1, SERVER_PORT).unwrap()),
+            ]);
             let mut network = Self {
                 inner: ReactorInner {
                     device,
                     iface,
                     sockets,
-                    tcp_port_allocator: TcpPortAllocator::new(),
+                    tcp_ports: ports,
+                    tcp_queue: 0,
+                    tcp_rss: None,
+                    _tcp_worker: None,
+                    tcp_leases: leases,
+                    socket_scope_closed: false,
+                    stopped: false,
                     orphaned_closing: vec![],
                 },
                 client,
@@ -438,6 +622,102 @@ mod tests {
             self.inner.poll_egress(now);
             self.inner.cleanup_orphaned();
         }
+    }
+
+    #[test]
+    fn shutdown_retains_owned_entries_and_drains_abandoned_resets() {
+        let mut network = TestNetwork::new();
+        let mut udp = smoltcp::socket::udp::Socket::new(
+            smoltcp::socket::udp::PacketBuffer::new(
+                vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 1],
+                vec![0; 64],
+            ),
+            smoltcp::socket::udp::PacketBuffer::new(
+                vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 1],
+                vec![0; 64],
+            ),
+        );
+        udp.bind(57000).unwrap();
+        let udp = network.inner.sockets.add(udp);
+        network.inner.device.blocked = true;
+        network.inner.retire_tcp_socket(network.client);
+        network.inner.shutdown_sockets(false);
+        assert!(network.inner.socket_scope_closed);
+        assert_eq!(network.inner.sockets.iter().count(), 3);
+        assert_eq!(network.inner.orphaned_closing, [network.client]);
+        assert!(
+            !network
+                .inner
+                .sockets
+                .get::<smoltcp::socket::udp::Socket>(udp)
+                .is_open()
+        );
+        for _ in 0..3 {
+            network.tick(1);
+            assert_eq!(network.inner.tcp_ports.reserved_ports(), 2);
+        }
+        network.inner.device.blocked = false;
+        network.tick(1);
+        assert_eq!(network.inner.sockets.iter().count(), 2);
+        assert!(network.inner.orphaned_closing.is_empty());
+        assert_eq!(network.inner.tcp_ports.reserved_ports(), 1);
+        network.inner.retire_tcp_socket(network.server);
+        network.inner.sockets.remove(udp);
+        assert!(network.inner.sockets.iter().next().is_none());
+        assert_eq!(network.inner.tcp_ports.reserved_ports(), 0);
+    }
+
+    #[test]
+    fn shutdown_retains_time_wait_and_stopping_quarantines_the_group() {
+        let mut network = TestNetwork::new();
+        network
+            .inner
+            .sockets
+            .get_mut::<tcp::Socket>(network.client)
+            .close();
+        for _ in 0..100 {
+            network.tick(1);
+            if network.state(network.server) == State::CloseWait {
+                break;
+            }
+        }
+        network
+            .inner
+            .sockets
+            .get_mut::<tcp::Socket>(network.server)
+            .close();
+        for _ in 0..100 {
+            network.tick(1);
+            if network.state(network.client) == State::TimeWait {
+                break;
+            }
+        }
+        assert_eq!(network.state(network.client), State::TimeWait);
+        network.inner.retire_tcp_socket(network.client);
+        network.inner.retire_tcp_socket(network.server);
+        network.inner.shutdown_sockets(false);
+        network.tick(9_999);
+        assert_eq!(network.state(network.client), State::TimeWait);
+        network.tick(1);
+        assert!(network.inner.sockets.iter().next().is_none());
+        assert_eq!(network.inner.tcp_ports.reserved_ports(), 0);
+
+        let mut failed = TestNetwork::new();
+        failed.inner.retire_tcp_socket(failed.client);
+        let server = failed.server;
+        let inner = Rc::new(RefCell::new(failed.inner));
+        let reactor = Reactor {
+            inner: inner.clone(),
+        };
+        drop(reactor);
+        assert!(inner.borrow().socket_scope_closed);
+        assert!(inner.borrow().stopped);
+        assert!(inner.borrow().tcp_ports.is_closed());
+        assert_eq!(inner.borrow().sockets.iter().count(), 1);
+        assert_eq!(inner.borrow().tcp_ports.reserved_ports(), 1);
+        inner.borrow_mut().retire_tcp_socket(server);
+        assert!(inner.borrow().sockets.iter().next().is_none());
+        assert_eq!(inner.borrow().tcp_ports.reserved_ports(), 0);
     }
 
     #[test]
@@ -516,9 +796,20 @@ mod tests {
             assert!(network.inner.tcp_port_in_use(LOCAL_PORT));
             network.tick(9_999);
             assert!(network.inner.tcp_port_in_use(LOCAL_PORT));
+            assert!(matches!(
+                network.inner.tcp_ports.connect(1, LOCAL_PORT, [], |_| true),
+                Err(crate::socket::ConnectError::AddrInUse)
+            ));
             assert_eq!(network.state(network.client), State::TimeWait);
             network.tick(1);
             assert!(!network.inner.tcp_port_in_use(LOCAL_PORT));
+            drop(
+                network
+                    .inner
+                    .tcp_ports
+                    .connect(1, LOCAL_PORT, [], |_| true)
+                    .unwrap(),
+            );
             assert!(network.inner.orphaned_closing.is_empty());
             assert_eq!(network.inner.sockets.iter().count(), 1);
         }
@@ -542,6 +833,10 @@ mod tests {
                 assert!(network.inner.tcp_port_in_use(LOCAL_PORT));
                 assert_eq!(network.state(network.client), State::Closed);
                 assert_eq!(network.inner.orphaned_closing, [network.client]);
+                assert!(matches!(
+                    network.inner.tcp_ports.connect(1, LOCAL_PORT, [], |_| true),
+                    Err(crate::socket::ConnectError::AddrInUse)
+                ));
             }
             network.inner.device.blocked = false;
             network.tick(1);

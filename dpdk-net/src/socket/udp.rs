@@ -40,6 +40,9 @@ impl UdpSocket {
         max_packet_size: usize,
     ) -> Result<Self, BindError> {
         let mut inner = handle.inner.borrow_mut();
+        if inner.socket_scope_closed {
+            return Err(BindError::InvalidState);
+        }
 
         // Create packet buffers for UDP
         let rx_meta = vec![udp::PacketMetadata::EMPTY; rx_buffer_packets];
@@ -69,6 +72,9 @@ impl UdpSocket {
     /// Check whether the socket is open (bound to a port)
     pub fn is_open(&self) -> bool {
         let inner = self.reactor.borrow();
+        if inner.socket_scope_closed {
+            return false;
+        }
         let socket = inner.sockets.get::<udp::Socket>(self.handle);
         socket.is_open()
     }
@@ -76,6 +82,9 @@ impl UdpSocket {
     /// Get the local endpoint this socket is bound to
     pub fn endpoint(&self) -> smoltcp::wire::IpListenEndpoint {
         let inner = self.reactor.borrow();
+        if inner.socket_scope_closed {
+            return 0.into();
+        }
         let socket = inner.sockets.get::<udp::Socket>(self.handle);
         socket.endpoint()
     }
@@ -101,6 +110,9 @@ impl UdpSocket {
     /// Close the socket.
     pub fn close(&self) {
         let mut inner = self.reactor.borrow_mut();
+        if inner.socket_scope_closed {
+            return;
+        }
         let socket = inner.sockets.get_mut::<udp::Socket>(self.handle);
         socket.close();
     }
@@ -127,6 +139,9 @@ impl Future for UdpSendFuture<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut inner = self.socket.reactor.borrow_mut();
+        if inner.socket_scope_closed {
+            return Poll::Ready(Err(SendError::Unaddressable));
+        }
         let socket = inner.sockets.get_mut::<udp::Socket>(self.socket.handle);
 
         match socket.send_slice(self.data, self.endpoint) {
@@ -152,6 +167,9 @@ impl Future for UdpRecvFuture<'_> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut inner = self.socket.reactor.borrow_mut();
+        if inner.socket_scope_closed {
+            return Poll::Ready(Err(RecvError::Exhausted));
+        }
         let socket = inner.sockets.get_mut::<udp::Socket>(self.socket.handle);
 
         match socket.recv_slice(self.buf) {

@@ -1,7 +1,10 @@
 use arrayvec::ArrayVec;
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, Ipv4Address};
+use smoltcp::wire::{
+    EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Address, Ipv4Packet,
+    TcpPacket,
+};
 use std::sync::Arc;
 
 use crate::api::rte::eth::EthDev;
@@ -178,6 +181,10 @@ impl DpdkDevice {
         Ok(info.nb_rx_queues == 1)
     }
 
+    pub(crate) fn tcp_queue(&self) -> (u16, u16) {
+        (self.rxq.port_id(), self.rxq.queue_id())
+    }
+
     fn poll_rx(&mut self) {
         // Poll from network only when rx_batch is empty (drain-then-refill pattern).
         // This minimizes DPDK API calls and improves cache locality.
@@ -187,6 +194,34 @@ impl DpdkDevice {
             // pop() must preserve wire order, especially for successive MAC updates.
             self.rx_batch.reverse();
         }
+    }
+
+    fn trace_tcp_ingress(&self, bytes: &[u8]) {
+        if !tracing::enabled!(tracing::Level::TRACE) {
+            return;
+        }
+        let Ok(ethernet) = EthernetFrame::new_checked(bytes) else {
+            return;
+        };
+        if ethernet.ethertype() != EthernetProtocol::Ipv4 {
+            return;
+        }
+        let Ok(ip) = Ipv4Packet::new_checked(ethernet.payload()) else {
+            return;
+        };
+        if ip.next_header() != IpProtocol::Tcp || ip.more_frags() || ip.frag_offset() != 0 {
+            return;
+        }
+        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+            return;
+        };
+        tracing::trace!(
+            port = self.rxq.port_id(), queue = self.rxq.queue_id(),
+            source = %ip.src_addr(), destination = %ip.dst_addr(),
+            source_port = tcp.src_port(), destination_port = tcp.dst_port(),
+            syn = tcp.syn(), ack = tcp.ack(), fin = tcp.fin(), rst = tcp.rst(),
+            payload = tcp.payload().len(), "TCP wire ingress"
+        );
     }
 
     fn process_buffered_fragments(&mut self, timestamp: Instant) {
@@ -210,6 +245,15 @@ impl DpdkDevice {
         if !self.tx_batch.is_empty() {
             self.txq.tx(&mut self.tx_batch);
         }
+    }
+
+    pub(crate) fn has_pending_tx(&self) -> bool {
+        !self.tx_batch.is_empty()
+    }
+
+    pub(crate) fn discard_pending_packets(&mut self) {
+        self.rx_batch.clear();
+        self.tx_batch.clear();
     }
 
     /// Inject a packet into the receive path.
@@ -273,6 +317,7 @@ impl Device for DpdkDevice {
             let packet = match source {
                 IngressSource::Network => {
                     if let Some(mbuf) = self.rx_batch.pop() {
+                        self.trace_tcp_ingress(mbuf.data());
                         if let Some(ingress) = &mut self.fragments
                             && is_fragment(mbuf.data())
                         {

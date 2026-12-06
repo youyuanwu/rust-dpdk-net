@@ -51,7 +51,26 @@ DpdkApp::new()
 
 ## Shutdown
 
-`run()` blocks until all worker closures return. After all workers exit, the EthDev is stopped and closed.
+`run()` owns each worker's `LocalSet` and socket scope. A callback returning leaves
+its local tasks, sockets, and reactor active until all callbacks finish. Applications
+must await work they want to complete gracefully before returning; detached tasks
+do not delay group shutdown.
+
+When all callbacks finish, the runner cancels remaining local tasks and closes
+leftover sockets on every worker. Open TCP sockets are reset; already-closing TCP
+sockets retain FIN/reset/TIME_WAIT cleanup. UDP sockets are closed and queued
+datagrams discarded. Handles from the ended scope cannot open or use sockets.
+Socket entries and their TCP leases remain owned until the handles are dropped.
+Dropping TCP handles transfers cleanup to the reactor. After abandoned sockets
+and buffered TX drain, any still-owned entries fail the group with an explicit
+retained-socket error. Late drops safely remove their entries after reactor stop.
+
+The reactor is polled independently of the application task scope. Callback
+completion triggers group shutdown; a separate worker-completion counter tracks
+socket and buffered-TX cleanup. Every reactor keeps polling until all workers
+finish cleanup, then the device is closed. There is no application or cleanup
+timeout. Normal TCP timers still apply, and a peer that never completes an existing
+FIN exchange can keep cleanup waiting.
 
 The DPDK axum/tonic serving wrappers now return `Result` and drain active
 connections after their shutdown future completes. Accept failures are terminal
@@ -61,13 +80,21 @@ The default `DpdkApp` runtime does not enable Tokio's timer driver. Its
 reactor uses its own monotonic clock; using the shared HTTP server's optional
 shutdown deadline requires a timer-enabled Tokio runtime.
 
+Worker/reactor failure closes the group, cancels application scopes, and reclaims
+abandoned sockets and queued packets with explicit failure reporting. Still-owned
+socket entries remain until their handles are dropped. Rust panics are caught
+before crossing the C lcore callback boundary. See [TCP active opens](TcpActiveOpen.md).
+If worker launch fails, the runner cancels the group and joins only the lcores it
+successfully launched; pre-existing work on a busy lcore is not joined.
+
 ## Multi-Queue ARP
 
 `DpdkApp` creates one `ArpFanout` endpoint per queue. Queue zero forwards bounded
 copies of received ARP replies; each worker retains its own smoltcp neighbor
 cache and expiry rules. A full inbox drops only the newest copy with reporting,
-not the worker group. Keep queue zero's callback/reactor alive while other
-workers need new neighbor discovery. See [Internals](../Internals.md).
+not the worker group. The runner keeps queue zero's reactor alive after its
+callback ends while other workers still need discovery or cleanup. Its application
+tasks and sockets remain active until group shutdown. See [Internals](../Internals.md).
 
 ## Testing with Virtual Devices
 

@@ -2,6 +2,13 @@
 
 This example demonstrates a TCP echo server running on DPDK with smoltcp.
 
+## Multi-queue client qualification
+
+`tcp_rss_client` exercises eight outbound clients against an isolated Linux
+echo peer, with actual RX-queue tracing and a changed-RSS failure case.
+See [the qualification procedure](../../docs/Design/TcpActiveOpen.md#native-qualification).
+Never select a management NIC.
+
 ## What it does
 
 - Binds to eth1 (10.0.0.5) using DPDK

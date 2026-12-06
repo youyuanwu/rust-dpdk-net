@@ -277,8 +277,33 @@ fn tcp_ports_and_bridge_cancellation() -> dpdk_net::Result<()> {
     port.close()?;
     assert!(matches!(
         TcpStream::connect(&handle, PEER_IP.into(), 8080, 0, usize::MAX, usize::MAX,),
+        Err(ConnectError::InvalidState)
+    ));
+    let mut device = DpdkDevice::new(
+        RxQueue::new(port.dev.port_id(), 0),
+        TxQueue::new(port.dev.port_id(), 0),
+        pool.clone(),
+        1500,
+        2048,
+    );
+    let iface = Interface::new(
+        Config::new(LOCAL_MAC.into()),
+        &mut device,
+        Instant::from(std::time::Instant::now()),
+    );
+    let query_reactor = Reactor::new(device, iface);
+    assert!(matches!(
+        TcpStream::connect(
+            &query_reactor.handle(),
+            PEER_IP.into(),
+            8080,
+            0,
+            usize::MAX,
+            usize::MAX,
+        ),
         Err(ConnectError::Device(_))
     ));
+    drop(query_reactor);
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, multiqueue_active_opens_are_rejected(&pool))?;
     drop(local);

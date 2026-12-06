@@ -42,10 +42,13 @@ Packets that arrive on the wrong queue (due to RSS hash collisions or asymmetric
 
 ### Multi-Queue TCP Active Opens
 
-TCP active opens on multi-queue or ARP-sharing reactors return
-`ConnectError::Unsupported`. Single-queue connects and multi-queue listeners
-remain supported. Cross-worker port ownership and reverse-flow RSS steering
-are pending: [#46](https://github.com/youyuanwu/rust-dpdk-net/issues/46).
+Multi-queue active opens require shared TCP ownership and an explicit RSS policy.
+`DpdkApp::tcp_active_open_rss()` supports the qualified QEMU/virtio profile;
+unconfigured or unsupported reactors still return `ConnectError::Unsupported`.
+Other PMDs, IPv6 active-open policies and live connection migration remain
+unsupported. Single-queue behavior is unchanged.
+See [the design and qualification](Design/TcpActiveOpen.md) and
+[#46](https://github.com/youyuanwu/rust-dpdk-net/issues/46).
 
 ### Continuous Polling Overhead
 
@@ -102,7 +105,13 @@ Each queue requires its own smoltcp interface with dedicated socket buffers. Wit
 
 ### Graceful Shutdown
 
-Closing connections during shutdown may not complete TCP's FIN handshake if the reactor stops polling before the connection fully closes.
+`DpdkApp` keeps local tasks and sockets active after an individual callback returns.
+When all callbacks finish, it cancels local tasks and resets unclosed TCP sockets.
+Applications must await graceful work and close streams/servers before returning.
+Socket handles must be dropped by shutdown; escaped handles cause an explicit
+cleanup error and retain their entries until dropped.
+Pending FIN/reset/TIME_WAIT cleanup has no deadline and can wait indefinitely for
+an unresponsive peer. Low-level reactor users must maintain polling themselves.
 
 ## OS Thread Bridge Limitations
 

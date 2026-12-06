@@ -2,6 +2,9 @@
 
 End-to-end tests that run against Azure VMs deployed with the Bicep templates.
 
+For manual multi-queue TCP RSS qualification in an isolated local VM lab, see
+[tcp-rss/](tcp-rss/README.md). Those Python tools are not currently wired into CI.
+
 ## Prerequisites
 
 ```sh
