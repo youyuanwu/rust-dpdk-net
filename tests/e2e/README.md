@@ -67,6 +67,44 @@ build/docs/azure-deployment-outputs.json
 
 This file is created by `make azure_vm_deploy` or `make azure_vm_outputs`.
 
+### Local KVM inventory and readiness
+
+Local e2e playbooks require both `dpdk-vm1` and `dpdk-vm2`. Discovery matches each
+domain's management NIC on the `default` libvirt network to DHCP leases by MAC,
+not hostname. Missing hosts fail instead of allowing Ansible to skip a play.
+
+CI polls both guests' SSH and cloud-init status with one 600-second deadline,
+refreshing management IPs on every attempt. Cloud-init errors fail immediately.
+Initial cloud-init networking enables DHCP only on management (`enp0s3`); the
+isolated DPDK NIC (`enp0s4`) has its static address from boot and is optional for
+network-online. It does not wait for a DHCP server on the data network.
+After both guests finish booting, CI reuses one validated JSON inventory for
+connectivity, DPDK setup, and HTTP tests.
+
+To use the same readiness check manually:
+
+```sh
+export LIBVIRT_DEFAULT_URI=qemu:///system
+export E2E_INVENTORY="$(mktemp --suffix=.json)"
+python3 tests/e2e/inventory_local.py --wait-ready --timeout 600 > "$E2E_INVENTORY" &&
+./tests/e2e/run_tests.sh --local playbooks/setup_dpdk.yml &&
+./tests/e2e/run_tests.sh --local playbooks/http_server_test.yml
+rm -f -- "$E2E_INVENTORY"
+unset E2E_INVENTORY
+```
+
+The JSON snapshot uses Ansible's static inventory format, including host variables.
+Without `E2E_INVENTORY`, each `--local` invocation snapshots and validates the
+current MAC-based inventory before passing it to Ansible. DPDK setup enforces the
+expected package version; HTTP tests check both binaries' shared libraries before
+launch.
+
+Run the readiness regressions without libvirt or VMs:
+
+```sh
+python3 -m unittest discover -s tests/e2e -p 'test_inventory_local.py' -v
+```
+
 ## Adding New Tests
 
 Create a new playbook in `playbooks/` directory:

@@ -36,15 +36,22 @@ PLAYBOOK="${PLAYBOOK#tests/e2e/}"
 
 # Select inventory
 if [[ "$USE_LOCAL" == "true" ]]; then
-    INVENTORY="inventory_local.py"
+    if [[ -n "${E2E_INVENTORY:-}" ]]; then
+        INVENTORY="$E2E_INVENTORY"
+    else
+        INVENTORY=$(mktemp --suffix=.json)
+        trap 'rm -f -- "$INVENTORY"' EXIT
+        python3 "$SCRIPT_DIR/inventory_local.py" --snapshot > "$INVENTORY"
+    fi
     echo "=== Running Ansible E2E Tests (LOCAL VMs) ==="
 else
     INVENTORY="inventory.py"
     echo "=== Running Ansible E2E Tests (Azure VMs) ==="
 fi
 
-# Make inventory executable
-chmod +x "$INVENTORY"
+if [[ "$USE_LOCAL" != "true" ]]; then
+    chmod +x "$INVENTORY"
+fi
 
 echo "Playbook: $PLAYBOOK"
 echo "Inventory: $INVENTORY"
@@ -53,7 +60,11 @@ echo ""
 
 # Check inventory
 echo "=== Inventory ==="
-./"$INVENTORY" --list | jq -r '.vms.hosts[]' 2>/dev/null || echo "No VMs found"
+if [[ "$USE_LOCAL" == "true" ]]; then
+    python3 "$SCRIPT_DIR/inventory_local.py" --validate "$INVENTORY"
+else
+    ./"$INVENTORY" --list | jq -r '.vms.hosts[]' 2>/dev/null || echo "No VMs found"
+fi
 echo ""
 
 # Run the playbook with any extra arguments

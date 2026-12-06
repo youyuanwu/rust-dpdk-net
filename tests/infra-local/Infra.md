@@ -116,7 +116,9 @@ Cloud-init performs only essential setup to keep VM boot fast:
 
 1. **User setup** - Creates `azureuser` with SSH key and sudo access
 2. **Hugepages** - Configures hugepages for DPDK (default: 10 x 2MB)
-3. **DPDK network IP** - Sets static IP (10.0.1.x) on second NIC via netplan
+3. **Networking** - Initial network configuration enables DHCP only on management
+   (`enp0s3`) and assigns the DPDK NIC (`enp0s4`) its static IP (10.0.1.x). The
+   DPDK NIC is optional for network-online; no late netplan apply is needed.
 
 **Not done by cloud-init (deferred to Ansible):**
 - Package installation (apt update/install)
@@ -132,7 +134,10 @@ cd tests/e2e
 ./run_tests.sh --local playbooks/hello_world.yml
 ```
 
-The `inventory_local.py` script dynamically discovers VM IPs from libvirt DHCP leases.
+The `inventory_local.py` script matches management NIC MAC addresses to libvirt
+DHCP leases and requires both VMs. CI waits for SSH and cloud-init completion, then
+reuses a validated inventory. See [e2e readiness](../e2e/README.md#local-kvm-inventory-and-readiness)
+for the manual readiness check.
 
 ## Prerequisites
 
@@ -369,7 +374,7 @@ resource "libvirt_cloudinit_disk" "vm1_cloudinit" {
     version = 2
     ethernets = {
       eth0 = {
-        match = { name = "en*" }
+        match = { name = "enp0s3" }
         addresses = ["10.0.0.4/24"]
         gateway4 = "10.0.0.1"
       }

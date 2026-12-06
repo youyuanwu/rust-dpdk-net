@@ -114,6 +114,9 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    - name: Test local VM readiness helpers
+      run: python3 -m unittest discover -s tests/e2e -p 'test_inventory_local.py' -v
+
     - name: Install libvirt and QEMU
       run: |
         sudo apt-get update
@@ -184,45 +187,11 @@ jobs:
       env:
         LIBVIRT_DEFAULT_URI: "qemu:///system"
 
-    - name: Wait for DHCP leases
+    - name: Wait for both VMs to finish booting
       run: |
-        echo "Waiting for VMs to get DHCP leases..."
-        for i in {1..120}; do
-          VM1_IP=$(virsh net-dhcp-leases default 2>/dev/null | grep "dpdk-vm1" | awk '{print $5}' | cut -d'/' -f1)
-          VM2_IP=$(virsh net-dhcp-leases default 2>/dev/null | grep "dpdk-vm2" | awk '{print $5}' | cut -d'/' -f1)
-          if [[ -n "$VM1_IP" && -n "$VM2_IP" ]]; then
-            echo "Both VMs have DHCP leases:"
-            echo "  VM1: $VM1_IP"
-            echo "  VM2: $VM2_IP"
-            break
-          fi
-          echo "Attempt $i/120: Waiting..."
-          sleep 5
-        done
-        # Show current leases
-        virsh net-dhcp-leases default
-      env:
-        LIBVIRT_DEFAULT_URI: "qemu:///system"
-
-    - name: Wait for SSH to be ready
-      run: |
-        for vm in 1 2; do
-          echo "Waiting for SSH on VM${vm}..."
-          IP=$(virsh net-dhcp-leases default 2>/dev/null | grep "dpdk-vm${vm}" | awk '{print $5}' | cut -d'/' -f1)
-          if [[ -z "$IP" ]]; then
-            echo "ERROR: No IP for VM${vm}"
-            exit 1
-          fi
-          for i in {1..60}; do
-            if ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o BatchMode=yes \
-                   -o UserKnownHostsFile=/dev/null azureuser@"$IP" "exit 0" 2>/dev/null; then
-              echo "VM${vm} ($IP) SSH is ready"
-              break
-            fi
-            echo "  Attempt $i/60: Waiting for SSH..."
-            sleep 5
-          done
-        done
+        inventory="$RUNNER_TEMP/e2e-inventory.json"
+        python3 tests/e2e/inventory_local.py --wait-ready --timeout 600 > "$inventory"
+        echo "E2E_INVENTORY=$inventory" >> "$GITHUB_ENV"
       env:
         LIBVIRT_DEFAULT_URI: "qemu:///system"
 
