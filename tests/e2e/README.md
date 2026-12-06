@@ -75,6 +75,9 @@ not hostname. Missing hosts fail instead of allowing Ansible to skip a play.
 
 CI polls both guests' SSH and cloud-init status with one 600-second deadline,
 refreshing management IPs on every attempt. Cloud-init errors fail immediately.
+Initial cloud-init networking enables DHCP only on management (`enp0s3`); the
+isolated DPDK NIC (`enp0s4`) has its static address from boot and is optional for
+network-online. It does not wait for a DHCP server on the data network.
 After both guests finish booting, CI reuses one validated JSON inventory for
 connectivity, DPDK setup, and HTTP tests.
 

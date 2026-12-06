@@ -9,6 +9,25 @@ locals {
   # DPDK network: 10.0.1.0/24 (isolated)
   vm1_dpdk_ip = "10.0.1.4"
   vm2_dpdk_ip = "10.0.1.6"
+
+  vm_network_configs = {
+    for vm, address in { vm1 = local.vm1_dpdk_ip, vm2 = local.vm2_dpdk_ip } : vm => yamlencode({
+      version = 2
+      ethernets = merge({
+        enp0s3 = {
+          dhcp4 = true
+          dhcp6 = false
+        }
+      }, var.nics_per_vm >= 2 ? {
+        enp0s4 = {
+          addresses = ["${address}/24"]
+          dhcp4     = false
+          dhcp6     = false
+          optional  = true
+        }
+      } : {})
+    })
+  }
 }
 
 # =============================================================================
@@ -152,32 +171,12 @@ resource "libvirt_cloudinit_disk" "vm1_cloudinit" {
       - path: /etc/sysctl.d/99-hugepages.conf
         content: |
           vm.nr_hugepages = ${var.hugepages_count}
-      - path: /etc/netplan/99-dpdk.yaml
-        permissions: '0600'
-        content: |
-          network:
-            version: 2
-            ethernets:
-              enp0s4:
-                addresses:
-                  - ${local.vm1_dpdk_ip}/24
     
     runcmd:
       - sysctl -p /etc/sysctl.d/99-hugepages.conf
-      - netplan apply || true
   EOF
 
-  network_config = yamlencode({
-    version = 2
-    ethernets = {
-      eth0 = {
-        match = {
-          name = "en*"
-        }
-        dhcp4 = true
-      }
-    }
-  })
+  network_config = local.vm_network_configs.vm1
 }
 
 # VM1 cloud-init volume
@@ -380,32 +379,12 @@ resource "libvirt_cloudinit_disk" "vm2_cloudinit" {
       - path: /etc/sysctl.d/99-hugepages.conf
         content: |
           vm.nr_hugepages = ${var.hugepages_count}
-      - path: /etc/netplan/99-dpdk.yaml
-        permissions: '0600'
-        content: |
-          network:
-            version: 2
-            ethernets:
-              enp0s4:
-                addresses:
-                  - ${local.vm2_dpdk_ip}/24
     
     runcmd:
       - sysctl -p /etc/sysctl.d/99-hugepages.conf
-      - netplan apply || true
   EOF
 
-  network_config = yamlencode({
-    version = 2
-    ethernets = {
-      eth0 = {
-        match = {
-          name = "en*"
-        }
-        dhcp4 = true
-      }
-    }
-  })
+  network_config = local.vm_network_configs.vm2
 }
 
 # VM2 cloud-init volume
