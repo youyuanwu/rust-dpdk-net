@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "dpdk-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrayvec",
  "dpdk-net-sys",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "dpdk-net-quinn"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dpdk-net-util",
  "quinn",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "dpdk-net-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bindgen",
  "cc",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "dpdk-net-tonic"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "dpdk-net",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "dpdk-net-util"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "http-local"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",

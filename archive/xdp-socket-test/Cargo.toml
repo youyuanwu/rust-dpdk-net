@@ -1,6 +1,7 @@
 [package]
 name = "xdp-socket-test"
 version = "0.1.0"
+publish = false
 edition = "2024"
 
 # See original repo: https://github.com/sudachen/xdp-rs
