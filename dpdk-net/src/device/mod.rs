@@ -26,7 +26,9 @@ mod ipv4_reassembly;
 
 pub use arp::{ARP_INBOX_CAPACITY, ArpFanout, ArpStats};
 pub use dpdk_device::*;
-pub use ipv4_dispatch::{Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4FragmentStats, Ipv4TcpRss};
+pub use ipv4_dispatch::{
+    Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4FragmentStats, Ipv4TcpRss, Ipv4TransportRss,
+};
 pub use ipv4_reassembly::{
     Ipv4Reassembler, Ipv4ReassemblyConfig, Ipv4ReassemblyError, Ipv4ReassemblyStats,
 };

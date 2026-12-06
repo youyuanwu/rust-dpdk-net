@@ -51,7 +51,26 @@ DpdkApp::new()
 
 ## Shutdown
 
-`run()` blocks until all worker closures return. After all workers exit, the EthDev is stopped and closed.
+`run()` owns each worker's `LocalSet` and socket scope. A callback returning leaves
+its local tasks, sockets, and reactor active until all callbacks finish. Applications
+must await work they want to complete gracefully before returning; detached tasks
+do not delay group shutdown.
+
+When all callbacks finish, the runner cancels remaining local tasks and closes
+leftover sockets on every worker. Open TCP sockets are reset; already-closing TCP
+sockets retain FIN/reset/TIME_WAIT cleanup. UDP sockets are closed and queued
+datagrams discarded. Handles from the ended scope cannot open or use sockets.
+Socket entries and their TCP leases remain owned until the handles are dropped.
+Dropping TCP handles transfers cleanup to the reactor. After abandoned sockets
+and buffered TX drain, any still-owned entries fail the group with an explicit
+retained-socket error. Late drops safely remove their entries after reactor stop.
+
+The reactor is polled independently of the application task scope. Callback
+completion triggers group shutdown; a separate worker-completion counter tracks
+socket and buffered-TX cleanup. Every reactor keeps polling until all workers
+finish cleanup, then the device is closed. There is no application or cleanup
+timeout. Normal TCP timers still apply, and a peer that never completes an existing
+FIN exchange can keep cleanup waiting.
 
 The DPDK axum/tonic serving wrappers now return `Result` and drain active
 connections after their shutdown future completes. Accept failures are terminal
@@ -61,13 +80,57 @@ The default `DpdkApp` runtime does not enable Tokio's timer driver. Its
 reactor uses its own monotonic clock; using the shared HTTP server's optional
 shutdown deadline requires a timer-enabled Tokio runtime.
 
+Worker/reactor failure closes the group, cancels application scopes, and reclaims
+abandoned sockets and queued packets with explicit failure reporting. Still-owned
+socket entries remain until their handles are dropped. Rust panics are caught
+before crossing the C lcore callback boundary. See [TCP active opens](TcpActiveOpen.md).
+If worker launch fails, the runner cancels the group and joins only the lcores it
+successfully launched; pre-existing work on a busy lcore is not joined.
+
+## Fixed-Peer UDP Clients
+
+`DpdkApp::udp_client_rss()` independently enables IPv4 UDP full-tuple RSS on the
+qualified QEMU/virtio profile. It can be combined with `tcp_active_open_rss()`.
+TCP and UDP policies share snapshot validation and Toeplitz/RETA lookup but are
+different types; enabling TCP does not enable UDP client allocation.
+
+Inside a worker, `UdpSocket::connect(&ctx.reactor, peer, rx_packets, tx_packets,
+max_packet_size)` synchronously reserves an exclusive ephemeral UDP port whose
+remote-to-local tuple maps to that worker, then binds the destination-selected
+local address. No handshake or packet is sent by `connect`. `send`/`recv` use
+the fixed peer; `send_to` rejects a different peer and `recv_from` filters foreign
+IP/port tuples before checking truncation. Filtering is bounded and yields.
+
+The runner shares separate TCP and UDP port registries. UDP binds exclude
+connected client ports, but TCP may use the same numeric port. UDP close/drop
+immediately discard queued datagrams and release reservations, without TCP's
+TIME_WAIT retention. Existing unrestricted `bind`/`send_to` behavior remains
+available; it does not gain outbound reply-placement guarantees.
+
+Connected clients support unicast IPv4 and unfragmented datagrams up to 1472
+bytes at a 1500-byte IP MTU. Device Ethernet frame capacity includes the separate
+14-byte header so full-size IP packets do not get dropped as oversized.
+UDP has no delivery acknowledgment, retry, or graceful flush. Applications must
+finish their exchanges before closing and handle missing replies themselves;
+the runner still imposes no timeout.
+
+Native qualification on 2026-12-06 used DPDK 23.11.7, QEMU 8.2.2, in-process
+virtio RSS, vhost off, and two queues. Both on-link and routed cases ran eight
+simultaneous clients (four per worker), each exchanging 1,049,544 exact payload
+bytes in 716 datagrams, including empty, odd-sized, and 1472-byte packets.
+An independent verifier checked every actual RX queue against the read-back
+40-byte key and full RETA. Changed-RSS rejection was verified after traffic on
+both queues, before a new socket or datagram. This is not physical-NIC or
+arbitrary-version qualification. See the [manual tools](../../tests/e2e/tcp-rss/README.md).
+
 ## Multi-Queue ARP
 
 `DpdkApp` creates one `ArpFanout` endpoint per queue. Queue zero forwards bounded
 copies of received ARP replies; each worker retains its own smoltcp neighbor
 cache and expiry rules. A full inbox drops only the newest copy with reporting,
-not the worker group. Keep queue zero's callback/reactor alive while other
-workers need new neighbor discovery. See [Internals](../Internals.md).
+not the worker group. The runner keeps queue zero's reactor alive after its
+callback ends while other workers still need discovery or cleanup. Its application
+tasks and sockets remain active until group shutdown. See [Internals](../Internals.md).
 
 ## Testing with Virtual Devices
 

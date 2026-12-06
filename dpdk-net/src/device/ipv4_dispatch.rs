@@ -16,14 +16,17 @@ use crate::api::rte::{mbuf::Mbuf, pktmbuf::MemPool};
 
 use super::{Ipv4Reassembler, Ipv4ReassemblyConfig, Ipv4ReassemblyError, Ipv4ReassemblyStats};
 
-/// Immutable ordinary Toeplitz IPv4/TCP mapping; this is not NIC qualification.
-pub struct Ipv4TcpRss {
+/// Immutable ordinary Toeplitz IPv4 transport mapping; not NIC qualification.
+pub struct Ipv4TransportRss {
     key: [u32; 10],
     reta: Box<[u16]>,
     queues: u16,
 }
 
-impl Ipv4TcpRss {
+/// IPv4/TCP mapping used by fragment dispatch.
+pub type Ipv4TcpRss = Ipv4TransportRss;
+
+impl Ipv4TransportRss {
     /// Only the ordinary, nonsymmetric 40-byte-key profile is supported.
     pub fn new(key: &[u8], reta: Vec<u16>, queues: u16) -> crate::api::Result<Self> {
         if key.len() != 40

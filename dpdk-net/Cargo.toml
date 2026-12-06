@@ -10,6 +10,9 @@ description = "DPDK networking"
 readme = "README.md"
 keywords = ["dpdk", "networking", "async", "tcp", "udp"]
 
+[features]
+test-utils = []
+
 [dependencies]
 smoltcp.workspace = true
 arrayvec.workspace = true

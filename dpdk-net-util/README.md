@@ -58,11 +58,28 @@ async fn get(reactor: &ReactorHandle) -> Result<(), Box<dyn std::error::Error>> 
 }
 ```
 
-`DpdkApp` keeps each worker's reactor polling until its closure returns. Its
-default Tokio runtime has no timer driver; timer-dependent operations need a
-timer-enabled runtime.
+`DpdkApp` owns worker-local tasks and sockets. Returning leaves them active until
+all callbacks finish. Group shutdown then cancels local tasks and closes leftovers;
+all reactors remain alive until TCP and buffered-TX cleanup finishes, without a
+timeout. Await graceful work and drop socket handles before shutdown. Escaped
+handles fail cleanup and retain their entries until dropped. The default Tokio
+runtime has no timer driver.
+
+For multi-queue TCP clients, opt in with `tcp_active_open_rss()` on the qualified
+QEMU/virtio backend; unsupported profiles fail before worker launch.
+See [RSS requirements and qualification](../docs/Design/TcpActiveOpen.md).
+
+For fixed-peer multi-queue UDP clients, independently opt in with
+`udp_client_rss()` on the qualified QEMU/virtio profile. Inside the callback,
+use `UdpSocket::connect(&ctx.reactor, peer, 8, 8, 1472)` and its `send`/`recv`
+methods. TCP and UDP policies and port registries are separate, while their
+allocation and RSS machinery is shared. UDP close/drop discard queued datagrams
+and release ports immediately; finish application-level exchanges first.
+See [UDP client semantics and qualification](../docs/Design/App.md#fixed-peer-udp-clients).
 
 For OS-thread access, create `DpdkBridge::pair()`, register workers with
-`bridge_workers.spawn(&ctx.reactor)` and keep those lcores running. Bridge
+`bridge_workers.spawn(&ctx.reactor)` and keep at least one callback running while
+the bridge is in use. Worker tasks remain available until group shutdown; closed
+worker channels are skipped. Bridge
 handles are `Send + Sync`; local sockets are not. See
 [bridge usage](src/bridge/mod.rs) and [DPDK build requirements](../dpdk-net-sys/README.md).

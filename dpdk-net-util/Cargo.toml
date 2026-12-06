@@ -23,6 +23,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+dpdk-net = { workspace = true, features = ["test-utils"] }
 http-body-util.workspace = true
 dpdk-net-test.workspace = true
 serial_test.workspace = true

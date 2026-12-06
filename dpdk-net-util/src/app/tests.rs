@@ -12,6 +12,9 @@ use smoltcp::wire::{EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, Tcp
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant as WallInstant};
 
+mod tcp_rss;
+mod udp_rss;
+
 const SERVER: Ipv4Address = Ipv4Address::new(10, 77, 0, 1);
 const PEER: Ipv4Address = Ipv4Address::new(10, 77, 0, 2);
 // Independently checked ordinary RSS hashes: bc30a50c, 5cfdd0e7, 95b2800f.
@@ -55,6 +58,8 @@ fn prepare_software_model(
             config: fragment_config(),
             provenance: "software test model (not PMD qualification)",
         }),
+        tcp_rss: None,
+        udp_rss: None,
     })
 }
 
@@ -608,7 +613,7 @@ impl Peer {
 
 #[test]
 fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_net::Result<()> {
-    let _watchdog = Watchdog::new(Duration::from_secs(20))?;
+    let _watchdog = Watchdog::new(Duration::from_secs(60))?;
     let name = format!("frag_app_{}", std::process::id());
     let _eal = init_eal(&name, 2)?;
     let ports_before = EthDev::count_avail();
@@ -721,5 +726,12 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
         "Fragment service leaked mbufs"
     );
     assert_eq!(EthDev::count_avail(), ports_before);
+    // DPDK cannot be reinitialized or move its main lcore to another test thread.
+    tcp_rss::rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive()?;
+    tcp_rss::group_shutdown_cancels_tasks_and_reports_escaped_sockets()?;
+    tcp_rss::busy_worker_launch_does_not_join_unrelated_work()?;
+    tcp_rss::unsupported_startup_and_worker_panic_fail_closed()?;
+    udp_rss::clients_follow_udp_reverse_tuples(false)?;
+    udp_rss::clients_follow_udp_reverse_tuples(true)?;
     Ok(())
 }

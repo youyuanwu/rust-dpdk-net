@@ -9,6 +9,11 @@ use dpdk_net::runtime::ReactorHandle;
 /// - Access to the lcore information (ID, socket, etc.)
 /// - Reactor handle for creating TCP/UDP sockets
 ///
+/// Sockets and local tasks belong to the worker's application scope. They remain
+/// active after its callback returns until all callbacks finish or a worker fails.
+/// Await application work that must finish gracefully before returning.
+/// Drop socket handles by group shutdown; escaped sockets cause a cleanup error.
+///
 /// # Example
 ///
 /// ```ignore
@@ -38,5 +43,6 @@ pub struct WorkerContext {
     /// Reactor handle for creating sockets.
     ///
     /// Use this to create `TcpListener` (server) or `TcpStream` (client).
+    /// Its socket scope ends at group shutdown, not when this callback returns.
     pub reactor: ReactorHandle,
 }

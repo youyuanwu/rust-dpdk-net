@@ -49,6 +49,11 @@
 //! ```
 
 mod port_allocator;
+mod ports;
 mod reactor;
+mod rss;
 
+pub(crate) use ports::{TcpPortLease, TcpWorkerLease, UdpPortLease, UdpWorkerLease};
+pub use ports::{TcpPortRegistry, UdpPortRegistry};
 pub use reactor::{Reactor, ReactorHandle, ReactorInner};
+pub use rss::{TcpRssPolicy, UdpRssPolicy};

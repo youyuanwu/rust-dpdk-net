@@ -1,7 +1,7 @@
 //! Async TCP socket implementation
 
 use crate::device::DpdkDevice;
-use crate::runtime::{ReactorHandle, ReactorInner};
+use crate::runtime::{ReactorHandle, ReactorInner, TcpPortLease};
 use futures_core::Stream;
 use futures_io::{AsyncRead, AsyncWrite};
 use smoltcp::iface::SocketHandle;
@@ -22,6 +22,8 @@ pub enum ConnectError {
     Unaddressable,
     AddrInUse,
     NoEphemeralPorts,
+    WrongQueue,
+    RssChanged,
     Unsupported,
     Device(crate::api::Errno),
 }
@@ -32,11 +34,17 @@ impl fmt::Display for ConnectError {
             Self::InvalidState => f.write_str("invalid TCP socket state"),
             Self::Unaddressable => f.write_str("unaddressable TCP endpoint"),
             Self::AddrInUse => f.write_str("TCP local port is already in use"),
-            Self::NoEphemeralPorts => f.write_str("no ephemeral TCP port is available"),
+            Self::NoEphemeralPorts => f.write_str("no eligible ephemeral TCP port is available"),
+            Self::WrongQueue => f.write_str("TCP source port steers replies to another RX queue"),
+            Self::RssChanged => {
+                f.write_str("TCP RSS configuration changed; active-open admission is closed")
+            }
             Self::Unsupported => f.write_str(
                 "multi-queue active-open ownership and reverse-flow steering are not configured",
             ),
-            Self::Device(error) => write!(f, "failed to query RX queue configuration: {error}"),
+            Self::Device(error) => {
+                write!(f, "failed to query TCP device/RSS configuration: {error}")
+            }
         }
     }
 }
@@ -63,11 +71,11 @@ impl From<ConnectError> for io::Error {
     fn from(error: ConnectError) -> Self {
         let kind = match error {
             ConnectError::InvalidState => io::ErrorKind::InvalidInput,
-            ConnectError::Unaddressable | ConnectError::NoEphemeralPorts => {
-                io::ErrorKind::AddrNotAvailable
-            }
+            ConnectError::Unaddressable
+            | ConnectError::NoEphemeralPorts
+            | ConnectError::WrongQueue => io::ErrorKind::AddrNotAvailable,
             ConnectError::AddrInUse => io::ErrorKind::AddrInUse,
-            ConnectError::Unsupported => io::ErrorKind::Unsupported,
+            ConnectError::Unsupported | ConnectError::RssChanged => io::ErrorKind::Unsupported,
             ConnectError::Device(error) => io::Error::from(error).kind(),
         };
         io::Error::new(kind, error)
@@ -122,12 +130,13 @@ impl TcpStream {
     /// state, unspecified local/remote addresses, or port already in use).
     ///
     /// A zero `local_port` selects an unused ephemeral port (49152-65535).
-    /// TCP ports are reserved reactor-wide, including listeners and closing
-    /// sockets that still have a local endpoint.
+    /// Ports are reserved across a configured worker group, including listeners
+    /// and closing sockets. Without a shared group, ownership is reactor-local.
     ///
-    /// Multi-queue devices and ARP-sharing reactors return
+    /// Multi-queue devices and ARP-sharing reactors without a valid TCP RSS policy return
     /// [`ConnectError::Unsupported`] before allocating ports, buffers, or sockets.
-    /// Cross-worker ownership and reverse-flow steering are not implemented.
+    /// With a policy, ephemeral ports must steer replies to this queue; explicit
+    /// ineligible ports return [`ConnectError::WrongQueue`].
     pub fn connect(
         handle: &ReactorHandle,
         remote_addr: IpAddress,
@@ -137,36 +146,76 @@ impl TcpStream {
         tx_buffer_size: usize,
     ) -> Result<Self, ConnectError> {
         let mut inner = handle.inner.borrow_mut();
-        if !inner
+        if inner.socket_scope_closed {
+            return Err(ConnectError::InvalidState);
+        }
+        let policy = inner.tcp_rss.clone();
+        if let Some(policy) = &policy {
+            if let Err(error) = policy.check_unchanged() {
+                inner.tcp_ports.close();
+                return Err(error);
+            }
+        } else if !inner
             .device
             .supports_active_open()
             .map_err(ConnectError::Device)?
         {
             return Err(ConnectError::Unsupported);
         }
-        let local_port = if local_port == 0 {
-            inner
-                .allocate_tcp_port()
-                .ok_or(ConnectError::NoEphemeralPorts)?
-        } else {
-            if inner.tcp_port_in_use(local_port) {
-                return Err(ConnectError::AddrInUse);
+        let placement = if let Some(policy) = &policy {
+            #[allow(unreachable_patterns)]
+            let remote_ip = match remote_addr {
+                IpAddress::Ipv4(ip) => ip,
+                _ => return Err(ConnectError::Unaddressable),
+            };
+            let local_ip = inner
+                .iface
+                .get_source_address_ipv4(&remote_ip)
+                .ok_or(ConnectError::Unaddressable)?;
+            if policy.domain().1 != local_ip {
+                return Err(ConnectError::Unaddressable);
             }
-            local_port
+            Some((local_ip, remote_ip, policy))
+        } else {
+            None
         };
+        let queue = inner.tcp_queue;
+        let lease = inner.tcp_ports.connect(
+            queue,
+            local_port,
+            ReactorInner::<DpdkDevice>::tcp_ports(&inner.sockets),
+            |port| {
+                placement.is_none_or(|(_, remote_ip, policy)| {
+                    policy.reply_queue(remote_ip, remote_port, port) == queue
+                })
+            },
+        );
+        if matches!(lease, Err(ConnectError::WrongQueue)) {
+            tracing::warn!(port = inner.device.tcp_queue().0, queue, local_port, remote_port,
+                remote = %remote_addr, "TCP source port does not steer replies to the owning queue");
+        }
+        let lease = lease?;
 
         let rx_buffer = tcp::SocketBuffer::new(vec![0; rx_buffer_size]);
         let tx_buffer = tcp::SocketBuffer::new(vec![0; tx_buffer_size]);
         let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
 
         // Connect before adding to socket set
-        socket.connect(
-            inner.iface.context(),
-            (remote_addr, remote_port),
-            local_port,
-        )?;
+        if let Some((local_ip, _, _)) = placement {
+            socket.connect(
+                inner.iface.context(),
+                (remote_addr, remote_port),
+                (local_ip, lease.port),
+            )?;
+        } else {
+            socket.connect(
+                inner.iface.context(),
+                (remote_addr, remote_port),
+                lease.port,
+            )?;
+        }
 
-        let socket_handle = inner.sockets.add(socket);
+        let socket_handle = inner.add_tcp_socket(socket, lease);
 
         Ok(TcpStream {
             handle: socket_handle,
@@ -192,6 +241,9 @@ impl TcpStream {
     /// Check if the stream is connected (in Established state)
     pub fn is_connected(&self) -> bool {
         let inner = self.reactor.borrow();
+        if inner.socket_scope_closed {
+            return false;
+        }
         let socket = inner.sockets.get::<tcp::Socket>(self.handle);
         socket.state() == State::Established
     }
@@ -199,6 +251,9 @@ impl TcpStream {
     /// Check if the stream is active (exchanging data)
     pub fn is_active(&self) -> bool {
         let inner = self.reactor.borrow();
+        if inner.socket_scope_closed {
+            return false;
+        }
         let socket = inner.sockets.get::<tcp::Socket>(self.handle);
         socket.is_active()
     }
@@ -206,6 +261,9 @@ impl TcpStream {
     /// Get the current socket state
     pub fn state(&self) -> State {
         let inner = self.reactor.borrow();
+        if inner.socket_scope_closed {
+            return State::Closed;
+        }
         let socket = inner.sockets.get::<tcp::Socket>(self.handle);
         socket.state()
     }
@@ -251,6 +309,9 @@ impl TcpStream {
     /// This sends a RST and terminates the connection.
     pub fn abort(&self) {
         let mut inner = self.reactor.borrow_mut();
+        if inner.socket_scope_closed {
+            return;
+        }
         let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
         socket.abort();
     }
@@ -264,6 +325,12 @@ impl TcpStream {
         }
 
         let mut inner = self.reactor.borrow_mut();
+        if inner.socket_scope_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "reactor socket scope is closed",
+            )));
+        }
         let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
 
         match socket.recv_slice(buf) {
@@ -285,6 +352,12 @@ impl TcpStream {
     /// This is the core poll implementation used by both [`AsyncWrite`] and [`send`](Self::send).
     fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let mut inner = self.reactor.borrow_mut();
+        if inner.socket_scope_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "reactor socket scope is closed",
+            )));
+        }
         let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
 
         match socket.send_slice(buf) {
@@ -303,6 +376,12 @@ impl TcpStream {
     /// Poll for flushing the send buffer.
     fn poll_flush_io(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let inner = self.reactor.borrow_mut();
+        if inner.socket_scope_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "reactor socket scope is closed",
+            )));
+        }
         let socket = inner.sockets.get::<tcp::Socket>(self.handle);
 
         if socket.send_queue() == 0 {
@@ -320,6 +399,9 @@ impl TcpStream {
     fn poll_close_io(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         {
             let mut inner = self.reactor.borrow_mut();
+            if inner.socket_scope_closed {
+                return Poll::Ready(Ok(()));
+            }
             let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
 
             match socket.state() {
@@ -395,6 +477,7 @@ pub struct TcpListener {
     port: u16,
     rx_buffer_size: usize,
     tx_buffer_size: usize,
+    lease: Rc<TcpPortLease>,
 }
 
 impl TcpListener {
@@ -424,15 +507,25 @@ impl TcpListener {
     ) -> Result<Self, ListenError> {
         let backlog = backlog.max(1); // At least 1 socket
         let mut inner = handle.inner.borrow_mut();
+        if inner.socket_scope_closed {
+            return Err(ListenError::InvalidState);
+        }
         if inner.tcp_port_in_use(port) {
             return Err(ListenError::AddrInUse);
         }
-        let mut handles = Vec::with_capacity(backlog);
-
+        let lease = inner.tcp_ports.listen(inner.tcp_queue, port)?;
+        let mut sockets = Vec::with_capacity(backlog);
         for _ in 0..backlog {
-            let h =
-                Self::create_listening_socket(&mut inner, port, rx_buffer_size, tx_buffer_size)?;
-            handles.push(h);
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; rx_buffer_size]),
+                tcp::SocketBuffer::new(vec![0; tx_buffer_size]),
+            );
+            socket.listen(port)?;
+            sockets.push(socket);
+        }
+        let mut handles = Vec::with_capacity(backlog);
+        for socket in sockets {
+            handles.push(inner.add_tcp_socket(socket, lease.clone()));
         }
 
         Ok(TcpListener {
@@ -441,6 +534,7 @@ impl TcpListener {
             port,
             rx_buffer_size,
             tx_buffer_size,
+            lease,
         })
     }
 
@@ -450,12 +544,13 @@ impl TcpListener {
         port: u16,
         rx_buffer_size: usize,
         tx_buffer_size: usize,
+        lease: &Rc<TcpPortLease>,
     ) -> Result<SocketHandle, ListenError> {
         let rx_buffer = tcp::SocketBuffer::new(vec![0; rx_buffer_size]);
         let tx_buffer = tcp::SocketBuffer::new(vec![0; tx_buffer_size]);
         let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
         socket.listen(port)?;
-        let handle = inner.sockets.add(socket);
+        let handle = inner.add_tcp_socket(socket, lease.clone());
         Ok(handle)
     }
 
@@ -476,6 +571,9 @@ impl TcpListener {
     /// Check if a connection is pending (ready to be accepted)
     pub fn is_pending(&self) -> bool {
         let inner = self.reactor.borrow();
+        if inner.socket_scope_closed {
+            return false;
+        }
         self.handles.iter().any(|&h| {
             let socket = inner.sockets.get::<tcp::Socket>(h);
             matches!(socket.state(), State::SynReceived | State::Established)
@@ -485,6 +583,9 @@ impl TcpListener {
     /// Get the states of the internal sockets (for debugging)
     pub fn states(&self) -> Vec<State> {
         let inner = self.reactor.borrow();
+        if inner.socket_scope_closed {
+            return vec![State::Closed; self.handles.len()];
+        }
         self.handles
             .iter()
             .map(|&h| inner.sockets.get::<tcp::Socket>(h).state())
@@ -508,14 +609,8 @@ impl Stream for TcpListener {
 impl Drop for TcpListener {
     fn drop(&mut self) {
         let mut inner = self.reactor.borrow_mut();
-
-        // Close all listening sockets
         for &handle in &self.handles {
-            let socket = inner.sockets.get_mut::<tcp::Socket>(handle);
-            if socket.state() != State::Closed {
-                socket.abort();
-            }
-            inner.sockets.remove(handle);
+            inner.retire_tcp_socket(handle);
         }
     }
 }
@@ -536,6 +631,9 @@ impl<'a> Future for AcceptFuture<'a> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        if this.listener.reactor.borrow().socket_scope_closed {
+            return Poll::Ready(Err(ListenError::InvalidState));
+        }
 
         // Find a socket that has an established connection
         let established_idx = {
@@ -570,6 +668,7 @@ impl<'a> Future for AcceptFuture<'a> {
                     this.listener.port,
                     this.listener.rx_buffer_size,
                     this.listener.tx_buffer_size,
+                    &this.listener.lease,
                 )?;
 
                 // Replace the connected handle with the new listening one
@@ -621,6 +720,9 @@ impl<'a> Future for WaitConnectedFuture<'a> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut inner = self.socket.reactor.borrow_mut();
+        if inner.socket_scope_closed {
+            return Poll::Ready(Err(()));
+        }
         let socket = inner.sockets.get_mut::<tcp::Socket>(self.socket.handle);
 
         // Check connection state

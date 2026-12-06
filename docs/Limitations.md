@@ -42,10 +42,23 @@ Packets that arrive on the wrong queue (due to RSS hash collisions or asymmetric
 
 ### Multi-Queue TCP Active Opens
 
-TCP active opens on multi-queue or ARP-sharing reactors return
-`ConnectError::Unsupported`. Single-queue connects and multi-queue listeners
-remain supported. Cross-worker port ownership and reverse-flow RSS steering
-are pending: [#46](https://github.com/youyuanwu/rust-dpdk-net/issues/46).
+Multi-queue active opens require shared TCP ownership and an explicit RSS policy.
+`DpdkApp::tcp_active_open_rss()` supports the qualified QEMU/virtio profile;
+unconfigured or unsupported reactors still return `ConnectError::Unsupported`.
+Other PMDs, IPv6 active-open policies and live connection migration remain
+unsupported. Single-queue behavior is unchanged.
+See [the design and qualification](Design/TcpActiveOpen.md) and
+[#46](https://github.com/youyuanwu/rust-dpdk-net/issues/46).
+
+### Multi-Queue UDP Clients
+
+Fixed-peer IPv4 clients use `UdpSocket::connect` with an independent UDP RSS
+policy. `DpdkApp::udp_client_rss()` supports the qualified two-queue QEMU/virtio
+profile and may be combined with TCP RSS. Missing policies and unsupported PMDs
+return errors before socket allocation or transmission. Existing unrestricted
+UDP binds remain available but do not guarantee client reply placement.
+Peer changes, IPv6 RSS clients, and fragmented UDP are unsupported. See
+[UDP client semantics and qualification](Design/App.md#fixed-peer-udp-clients).
 
 ### Continuous Polling Overhead
 
@@ -55,7 +68,9 @@ DPDK is poll-based, not interrupt-driven. CPU cores running the reactor are alwa
 
 ### TCP-Focused
 
-The library is primarily designed for TCP workloads. UDP support is only partially implemented.
+UDP provides asynchronous datagram operations and RSS-aware fixed-peer IPv4
+clients. It has no automatic delivery acknowledgment, retransmission, or graceful
+flush; applications must handle packet loss and finish exchanges before closing.
 
 ### IPv6 Untested
 
@@ -102,7 +117,13 @@ Each queue requires its own smoltcp interface with dedicated socket buffers. Wit
 
 ### Graceful Shutdown
 
-Closing connections during shutdown may not complete TCP's FIN handshake if the reactor stops polling before the connection fully closes.
+`DpdkApp` keeps local tasks and sockets active after an individual callback returns.
+When all callbacks finish, it cancels local tasks and resets unclosed TCP sockets.
+Applications must await graceful work and close streams/servers before returning.
+Socket handles must be dropped by shutdown; escaped handles cause an explicit
+cleanup error and retain their entries until dropped.
+Pending FIN/reset/TIME_WAIT cleanup has no deadline and can wait indefinitely for
+an unresponsive peer. Low-level reactor users must maintain polling themselves.
 
 ## OS Thread Bridge Limitations
 
