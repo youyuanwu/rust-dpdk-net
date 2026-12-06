@@ -48,3 +48,29 @@ For HTTP/gRPC, use [http-local](../http-local/README.md) or the
 Multi-queue TCP listeners are supported. Active opens require shared TCP
 ownership and an explicit, qualified RSS policy; unconfigured reactors return
 `ConnectError::Unsupported`. See the [active-open design](../docs/Design/TcpActiveOpen.md).
+
+### UDP Client
+
+Associate one IPv4 peer without sending a packet or performing a handshake:
+
+```rust,no_run
+use dpdk_net::{runtime::ReactorHandle, socket::UdpSocket};
+use smoltcp::wire::IpEndpoint;
+
+async fn udp_echo(reactor: &ReactorHandle) -> Result<(), Box<dyn std::error::Error>> {
+    let peer = IpEndpoint::new(smoltcp::wire::IpAddress::v4(10, 0, 0, 1), 9000);
+    let socket = UdpSocket::connect(reactor, peer, 8, 8, 1472)?;
+    socket.send(b"hello").await?;
+    let mut response = [0; 1472];
+    let length = socket.recv(&mut response).await?;
+    assert_eq!(&response[..length], b"hello");
+    socket.close();
+    Ok(())
+}
+```
+
+Single-queue clients need no RSS policy. Multi-queue clients require separate
+`UdpPortRegistry` and `UdpRssPolicy` setup via `Reactor::with_udp_ports` and
+`with_udp_rss`, or `DpdkApp::udp_client_rss()`. TCP policies cannot be substituted.
+UDP close/drop release ports immediately; packet loss needs application handling.
+See [UDP semantics and native qualification](../docs/Design/App.md#fixed-peer-udp-clients).

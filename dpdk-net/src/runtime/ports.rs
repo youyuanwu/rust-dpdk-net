@@ -1,4 +1,4 @@
-use super::port_allocator::TcpPortAllocator;
+use super::port_allocator::PortAllocator;
 use crate::api::{Errno, Result};
 use crate::socket::{ConnectError, ListenError};
 use smoltcp::wire::Ipv4Address;
@@ -7,15 +7,22 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// TCP port ownership shared by reactors on one port/local IPv4 address.
+/// Protocol-specific port ownership shared by reactors on one port/local address.
 ///
 /// Outbound ports are exclusive. A listening port can be shared by distinct
 /// queues, but cannot overlap an outbound reservation. Raw socket-set users
 /// must not bypass these reservations. Closed groups cannot be restarted.
 #[derive(Clone)]
-pub struct TcpPortRegistry {
+pub struct PortRegistry<const PROTOCOL: u8> {
     inner: Arc<Shared>,
 }
+
+pub type TcpPortRegistry = PortRegistry<6>;
+pub type UdpPortRegistry = PortRegistry<17>;
+pub(crate) type TcpPortLease = PortLease<6>;
+pub(crate) type UdpPortLease = PortLease<17>;
+pub(crate) type TcpWorkerLease = WorkerLease<6>;
+pub(crate) type UdpWorkerLease = WorkerLease<17>;
 
 struct Shared {
     domain: Option<(u16, Ipv4Address, u16)>,
@@ -26,7 +33,7 @@ struct Shared {
 struct Reservations {
     ports: BTreeMap<u16, Reservation>,
     workers: BTreeSet<u16>,
-    allocator: TcpPortAllocator,
+    allocator: PortAllocator,
 }
 
 struct Reservation {
@@ -34,15 +41,15 @@ struct Reservation {
     owners: BTreeSet<u16>,
 }
 
-pub(crate) struct TcpPortLease {
-    registry: TcpPortRegistry,
+pub(crate) struct PortLease<const PROTOCOL: u8> {
+    registry: PortRegistry<PROTOCOL>,
     pub(crate) port: u16,
     queue: u16,
 }
 
-pub(crate) struct TcpWorkerLease(TcpPortRegistry);
+pub(crate) struct WorkerLease<const PROTOCOL: u8>(PortRegistry<PROTOCOL>);
 
-impl TcpPortRegistry {
+impl<const PROTOCOL: u8> PortRegistry<PROTOCOL> {
     /// Create a registry for all queues of one port and one local IPv4 address.
     pub fn new(port_id: u16, address: Ipv4Address, queues: u16) -> Result<Self> {
         if queues == 0
@@ -67,7 +74,7 @@ impl TcpPortRegistry {
                 state: Mutex::new(Reservations {
                     ports: BTreeMap::new(),
                     workers: BTreeSet::new(),
-                    allocator: TcpPortAllocator::new(),
+                    allocator: PortAllocator::new(),
                 }),
             }),
         }
@@ -75,7 +82,7 @@ impl TcpPortRegistry {
 
     /// Stop new allocations across the group. Existing socket leases remain owned.
     pub fn close(&self) {
-        let _state = self.inner.state.lock().expect("TCP registry poisoned");
+        let _state = self.inner.state.lock().expect("Port registry poisoned");
         self.inner.closed.store(true, Ordering::Release);
     }
 
@@ -88,7 +95,7 @@ impl TcpPortRegistry {
         self.inner
             .state
             .lock()
-            .expect("TCP registry poisoned")
+            .expect("Port registry poisoned")
             .ports
             .len()
     }
@@ -97,23 +104,23 @@ impl TcpPortRegistry {
         self.inner.domain
     }
 
-    pub(crate) fn attach(&self, port: u16, queue: u16) -> Result<TcpWorkerLease> {
+    pub(crate) fn attach(&self, port: u16, queue: u16) -> Result<WorkerLease<PROTOCOL>> {
         let Some((expected, _, queues)) = self.domain() else {
             return Err(Errno::EINVAL);
         };
-        let mut state = self.inner.state.lock().expect("TCP registry poisoned");
+        let mut state = self.inner.state.lock().expect("Port registry poisoned");
         if port != expected || queue >= queues || self.is_closed() || !state.workers.insert(queue) {
             return Err(Errno::EINVAL);
         }
-        Ok(TcpWorkerLease(self.clone()))
+        Ok(WorkerLease(self.clone()))
     }
 
     pub(crate) fn listen(
         &self,
         queue: u16,
         port: u16,
-    ) -> std::result::Result<Rc<TcpPortLease>, ListenError> {
-        let mut state = self.inner.state.lock().expect("TCP registry poisoned");
+    ) -> std::result::Result<Rc<PortLease<PROTOCOL>>, ListenError> {
+        let mut state = self.inner.state.lock().expect("Port registry poisoned");
         if self.is_closed() {
             return Err(ListenError::InvalidState);
         }
@@ -139,8 +146,8 @@ impl TcpPortRegistry {
         requested: u16,
         occupied: impl IntoIterator<Item = u16>,
         mut eligible: impl FnMut(u16) -> bool,
-    ) -> std::result::Result<Rc<TcpPortLease>, ConnectError> {
-        let mut state = self.inner.state.lock().expect("TCP registry poisoned");
+    ) -> std::result::Result<Rc<PortLease<PROTOCOL>>, ConnectError> {
+        let mut state = self.inner.state.lock().expect("Port registry poisoned");
         if self.is_closed() {
             return Err(ConnectError::Unsupported);
         }
@@ -172,8 +179,8 @@ impl TcpPortRegistry {
         Ok(self.lease(queue, port))
     }
 
-    fn lease(&self, queue: u16, port: u16) -> Rc<TcpPortLease> {
-        Rc::new(TcpPortLease {
+    fn lease(&self, queue: u16, port: u16) -> Rc<PortLease<PROTOCOL>> {
+        Rc::new(PortLease {
             registry: self.clone(),
             port,
             queue,
@@ -181,18 +188,18 @@ impl TcpPortRegistry {
     }
 }
 
-impl Drop for TcpPortLease {
+impl<const PROTOCOL: u8> Drop for PortLease<PROTOCOL> {
     fn drop(&mut self) {
         let mut state = self
             .registry
             .inner
             .state
             .lock()
-            .expect("TCP registry poisoned");
+            .expect("Port registry poisoned");
         let reservation = state
             .ports
             .get_mut(&self.port)
-            .expect("TCP lease lost its reservation");
+            .expect("Port lease lost its reservation");
         assert!(reservation.owners.remove(&self.queue));
         if reservation.owners.is_empty() {
             state.ports.remove(&self.port);
@@ -200,7 +207,7 @@ impl Drop for TcpPortLease {
     }
 }
 
-impl Drop for TcpWorkerLease {
+impl<const PROTOCOL: u8> Drop for WorkerLease<PROTOCOL> {
     fn drop(&mut self) {
         self.0.close();
     }
@@ -210,6 +217,24 @@ impl Drop for TcpWorkerLease {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn udp_reservations_exclude_services_but_not_tcp_and_release_immediately() {
+        let udp = UdpPortRegistry::new(0, Ipv4Address::new(192, 0, 2, 1), 2).unwrap();
+        let tcp = TcpPortRegistry::new(0, Ipv4Address::new(192, 0, 2, 1), 2).unwrap();
+        let service = udp.listen(0, 49152).unwrap();
+        let client = udp.connect(1, 0, [], |_| true).unwrap();
+        assert_eq!(client.port, 49153);
+        assert!(matches!(
+            udp.listen(0, client.port),
+            Err(ListenError::AddrInUse)
+        ));
+        let same_tcp_port = tcp.connect(0, client.port, [], |_| true).unwrap();
+        drop(client);
+        drop(udp.connect(0, 49153, [], |_| true).unwrap());
+        drop((service, same_tcp_port));
+        assert_eq!(udp.reserved_ports(), 0);
+    }
 
     #[test]
     fn closed_group_retains_handle_owned_leases_until_drop() {

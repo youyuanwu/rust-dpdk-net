@@ -17,7 +17,7 @@ mod udp;
 pub use tcp::{
     AcceptFuture, ConnectError, ListenError, TcpListener, TcpStream, WaitConnectedFuture,
 };
-pub use udp::{UdpRecvFuture, UdpSendFuture, UdpSocket};
+pub use udp::{MAX_UDP_DATAGRAM_SIZE, UdpRecvFuture, UdpSendFuture, UdpSocket};
 
 // Re-export smoltcp error types for convenience
 pub use smoltcp::socket::udp::{

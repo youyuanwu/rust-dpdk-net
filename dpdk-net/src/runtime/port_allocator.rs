@@ -1,11 +1,11 @@
 const EPHEMERAL_PORT_START: u16 = 49152;
 const EPHEMERAL_PORT_COUNT: usize = u16::MAX as usize - EPHEMERAL_PORT_START as usize + 1;
 
-pub(super) struct TcpPortAllocator {
+pub(super) struct PortAllocator {
     next: u16,
 }
 
-impl TcpPortAllocator {
+impl PortAllocator {
     pub(super) fn new() -> Self {
         Self {
             next: EPHEMERAL_PORT_START,
@@ -46,7 +46,7 @@ mod tests {
 
     #[test]
     fn skips_occupied_ports_and_uses_fresh_ownership() {
-        let mut allocator = TcpPortAllocator::new();
+        let mut allocator = PortAllocator::new();
         assert_eq!(
             allocator.allocate([0, 80, EPHEMERAL_PORT_START]),
             Some(EPHEMERAL_PORT_START + 1)
@@ -59,7 +59,7 @@ mod tests {
 
     #[test]
     fn wraps_and_reports_exhaustion() {
-        let mut allocator = TcpPortAllocator { next: u16::MAX };
+        let mut allocator = PortAllocator { next: u16::MAX };
         assert_eq!(allocator.allocate(EPHEMERAL_PORT_START..=u16::MAX), None);
         assert_eq!(
             allocator.allocate(

@@ -43,7 +43,8 @@ into an RSS-enabled group's socket sets.
 
 ## RSS Placement Contract
 
-Reuse [Ipv4TcpRss](../../dpdk-net/src/device/ipv4_dispatch.rs) initially:
+Reuse [Ipv4TransportRss](../../dpdk-net/src/device/ipv4_dispatch.rs), also exported
+as `Ipv4TcpRss` for fragment dispatch:
 
 - Ordinary, nonsymmetric Toeplitz with a 40-byte key.
 - IPv4 TCP hashes both IP addresses and both transport ports, without
@@ -219,6 +220,11 @@ completion, late peer discovery after queue zero's callback returns, and cancell
 of background tasks with leaked socket handles. Existing single-queue and fragment dispatch regressions
 remain covered. Extending native support requires qualification, not merely
 passing ring tests.
+
+TCP and UDP now share the internal port-reservation and RSS snapshot/mapping
+mechanisms through protocol-specific public types. Fixed-peer UDP adds a separate
+opt-in and qualification; TCP ownership and FIN/TIME_WAIT behavior are unchanged.
+See [UDP client semantics](App.md#fixed-peer-udp-clients).
 
 ## Native Qualification
 

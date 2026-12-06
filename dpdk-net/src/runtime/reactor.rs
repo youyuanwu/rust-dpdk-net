@@ -5,7 +5,10 @@
 
 use crate::device::DpdkDevice;
 
-use super::{TcpPortLease, TcpPortRegistry, TcpRssPolicy, TcpWorkerLease};
+use super::{
+    TcpPortLease, TcpPortRegistry, TcpRssPolicy, TcpWorkerLease, UdpPortLease, UdpPortRegistry,
+    UdpRssPolicy, UdpWorkerLease,
+};
 
 use smoltcp::iface::{Interface, PollIngressSingleResult, SocketHandle, SocketSet};
 use smoltcp::phy::Device;
@@ -62,6 +65,10 @@ pub struct ReactorInner<D: Device> {
     pub(crate) tcp_rss: Option<TcpRssPolicy>,
     _tcp_worker: Option<TcpWorkerLease>,
     tcp_leases: HashMap<SocketHandle, Rc<TcpPortLease>>,
+    pub(crate) udp_ports: UdpPortRegistry,
+    pub(crate) udp_rss: Option<UdpRssPolicy>,
+    _udp_worker: Option<UdpWorkerLease>,
+    pub(crate) udp_leases: HashMap<SocketHandle, Rc<UdpPortLease>>,
     pub(crate) socket_scope_closed: bool,
     stopped: bool,
     /// Dropped TCP sockets awaiting close, TIME_WAIT expiry, or reset dispatch.
@@ -153,7 +160,9 @@ impl<D: Device> ReactorInner<D> {
         self.socket_scope_closed = true;
         if abort {
             self.tcp_ports.close();
+            self.udp_ports.close();
         }
+        self.udp_leases.clear();
         for (_, socket) in self.sockets.iter_mut() {
             match socket {
                 smoltcp::socket::Socket::Tcp(socket) => Self::close_tcp_socket(socket, abort),
@@ -252,6 +261,10 @@ impl Reactor<DpdkDevice> {
                 tcp_rss: None,
                 _tcp_worker: tcp_worker,
                 tcp_leases: HashMap::new(),
+                udp_ports: UdpPortRegistry::standalone(),
+                udp_rss: None,
+                _udp_worker: None,
+                udp_leases: HashMap::new(),
                 socket_scope_closed: false,
                 stopped: false,
                 orphaned_closing: Vec::new(),
@@ -294,6 +307,47 @@ impl Reactor<DpdkDevice> {
             _ => crate::api::Errno::EOPNOTSUPP,
         })?;
         inner.tcp_rss = Some(policy);
+        drop(inner);
+        Ok(self)
+    }
+
+    /// Share UDP service/client port reservations before creating any sockets.
+    pub fn with_udp_ports(self, ports: UdpPortRegistry) -> crate::api::Result<Self> {
+        let mut inner = self.inner.borrow_mut();
+        let (port, queue) = inner.device.tcp_queue();
+        let (_, address, _) = ports.domain().ok_or(crate::api::Errno::EINVAL)?;
+        if inner.udp_ports.domain().is_some()
+            || inner.sockets.iter().next().is_some()
+            || !inner
+                .iface
+                .ip_addrs()
+                .iter()
+                .any(|cidr| cidr.address() == address.into())
+        {
+            return Err(crate::api::Errno::EINVAL);
+        }
+        let worker = ports.attach(port, queue)?;
+        inner.udp_ports = ports;
+        inner._udp_worker = Some(worker);
+        drop(inner);
+        Ok(self)
+    }
+
+    /// Configure verified IPv4 UDP reply placement independently of TCP RSS.
+    pub fn with_udp_rss(self, policy: UdpRssPolicy) -> crate::api::Result<Self> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.udp_rss.is_some()
+            || inner.sockets.iter().next().is_some()
+            || inner.udp_ports.domain() != Some(policy.domain())
+            || inner.iface.ip_addrs().len() != 1
+        {
+            return Err(crate::api::Errno::EINVAL);
+        }
+        policy.check_unchanged().map_err(|error| match error {
+            crate::socket::ConnectError::Device(cause) => cause,
+            _ => crate::api::Errno::EOPNOTSUPP,
+        })?;
+        inner.udp_rss = Some(policy);
         drop(inner);
         Ok(self)
     }
@@ -371,7 +425,9 @@ impl Reactor<DpdkDevice> {
     /// ```
     pub async fn run_with_batch_size(self, batch_size: usize, cancel: Rc<Cell<bool>>) {
         while !cancel.get() {
-            if self.inner.borrow().tcp_ports.is_closed() {
+            if self.inner.borrow().tcp_ports.is_closed()
+                || self.inner.borrow().udp_ports.is_closed()
+            {
                 break;
             }
             let timestamp = Instant::from(std::time::Instant::now());
@@ -475,6 +531,10 @@ impl ReactorHandle {
 
     pub fn tcp_group_closed(&self) -> bool {
         self.inner.borrow().tcp_ports.is_closed()
+    }
+
+    pub fn udp_group_closed(&self) -> bool {
+        self.inner.borrow().udp_ports.is_closed()
     }
     /// Get the first IP address assigned to this reactor's network interface.
     ///
@@ -585,6 +645,10 @@ mod tests {
                     tcp_rss: None,
                     _tcp_worker: None,
                     tcp_leases: leases,
+                    udp_ports: UdpPortRegistry::standalone(),
+                    udp_rss: None,
+                    _udp_worker: None,
+                    udp_leases: HashMap::new(),
                     socket_scope_closed: false,
                     stopped: false,
                     orphaned_closing: vec![],

@@ -1,6 +1,6 @@
 use crate::api::rte::eth::{EthDev, rss_hf};
 use crate::api::{Errno, Result};
-use crate::device::Ipv4TcpRss;
+use crate::device::Ipv4TransportRss;
 use crate::socket::ConnectError;
 use smoltcp::wire::Ipv4Address;
 use std::ffi::CStr;
@@ -14,9 +14,12 @@ use tracing::error;
 /// flow rules. Readback cannot establish that deployment contract by itself.
 /// Keep device configuration stable for all live and retained closing sockets.
 #[derive(Clone)]
-pub struct TcpRssPolicy {
+pub struct RssPolicy<const FLOW: u64> {
     inner: Arc<Policy>,
 }
+
+pub type TcpRssPolicy = RssPolicy<{ rss_hf::NONFRAG_IPV4_TCP }>;
+pub type UdpRssPolicy = RssPolicy<{ rss_hf::NONFRAG_IPV4_UDP }>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Snapshot {
@@ -39,7 +42,7 @@ struct Policy {
     port: u16,
     address: Ipv4Address,
     snapshot: Snapshot,
-    rss: Ipv4TcpRss,
+    rss: Ipv4TransportRss,
     source: Source,
     query: Mutex<()>,
     invalid: AtomicBool,
@@ -65,21 +68,24 @@ impl Snapshot {
         })
     }
 
-    fn mapping(&self, queues: u16) -> Result<Ipv4TcpRss> {
-        let allowed = rss_hf::NONFRAG_IPV4_TCP | rss_hf::NONFRAG_IPV6_TCP;
+    fn mapping(&self, queues: u16, flow: u64) -> Result<Ipv4TransportRss> {
+        let allowed = rss_hf::NONFRAG_IPV4_TCP
+            | rss_hf::NONFRAG_IPV6_TCP
+            | rss_hf::NONFRAG_IPV4_UDP
+            | rss_hf::NONFRAG_IPV6_UDP;
         if self.driver != b"net_virtio"
             || self.queues != queues
-            || self.flags & rss_hf::NONFRAG_IPV4_TCP == 0
+            || self.flags & flow == 0
             || self.flags & !allowed != 0
             || (0..queues).any(|queue| !self.reta.contains(&queue))
         {
             return Err(Errno::EOPNOTSUPP);
         }
-        Ipv4TcpRss::new(&self.key, self.reta.clone(), queues)
+        Ipv4TransportRss::new(&self.key, self.reta.clone(), queues)
     }
 }
 
-impl TcpRssPolicy {
+impl<const FLOW: u64> RssPolicy<FLOW> {
     /// Capture effective RSS after device startup, before any worker sockets exist.
     ///
     /// Only `net_virtio` with the documented QEMU in-process backend is supported.
@@ -87,7 +93,7 @@ impl TcpRssPolicy {
     /// fail explicitly. This method never changes NIC configuration.
     pub fn query(port: u16, address: Ipv4Address, queues: u16) -> Result<Self> {
         let snapshot = Snapshot::read(port)?;
-        let rss = snapshot.mapping(queues)?;
+        let rss = snapshot.mapping(queues, FLOW)?;
         Ok(Self::create(port, address, snapshot, rss, Source::Native))
     }
 
@@ -95,7 +101,7 @@ impl TcpRssPolicy {
         port: u16,
         address: Ipv4Address,
         snapshot: Snapshot,
-        rss: Ipv4TcpRss,
+        rss: Ipv4TransportRss,
         source: Source,
     ) -> Self {
         Self {
@@ -126,11 +132,11 @@ impl TcpRssPolicy {
         let snapshot = Snapshot {
             driver: b"net_virtio".to_vec(),
             queues,
-            flags: rss_hf::NONFRAG_IPV4_TCP,
+            flags: FLOW,
             key: key.to_vec(),
             reta,
         };
-        let rss = snapshot.mapping(queues)?;
+        let rss = snapshot.mapping(queues, FLOW)?;
         Ok(Self::create(port, address, snapshot, rss, Source::Software))
     }
 
@@ -150,11 +156,7 @@ impl TcpRssPolicy {
     }
 
     pub(crate) fn check_unchanged(&self) -> std::result::Result<(), ConnectError> {
-        let _query = self
-            .inner
-            .query
-            .lock()
-            .expect("TCP RSS query lock poisoned");
+        let _query = self.inner.query.lock().expect("RSS query lock poisoned");
         if self.inner.invalid.load(Ordering::Acquire) {
             return Err(ConnectError::RssChanged);
         }
@@ -171,13 +173,14 @@ impl TcpRssPolicy {
                 self.inner.invalid.store(true, Ordering::Release);
                 match result {
                     Err(cause) => {
-                        error!(port = self.inner.port, error = %cause, "TCP RSS readback failed; closing active-open admission");
+                        error!(port = self.inner.port, flow = FLOW, error = %cause, "RSS readback failed; closing client admission");
                         Err(ConnectError::Device(cause))
                     }
                     Ok(_) => {
                         error!(
                             port = self.inner.port,
-                            "TCP RSS configuration changed; closing active-open admission"
+                            flow = FLOW,
+                            "RSS configuration changed; closing client admission"
                         );
                         Err(ConnectError::RssChanged)
                     }
@@ -219,20 +222,33 @@ mod tests {
         );
         let mut bad = snapshot();
         bad.flags |= rss_hf::IPV4;
-        assert!(bad.mapping(2).is_err());
-        assert!(snapshot().mapping(3).is_err());
+        assert!(bad.mapping(2, rss_hf::NONFRAG_IPV4_TCP).is_err());
+        assert!(snapshot().mapping(3, rss_hf::NONFRAG_IPV4_TCP).is_err());
+        assert!(snapshot().mapping(2, rss_hf::NONFRAG_IPV4_UDP).is_err());
+        let mut udp = snapshot();
+        udp.flags = rss_hf::NONFRAG_IPV4_UDP;
+        assert!(udp.mapping(2, rss_hf::NONFRAG_IPV4_UDP).is_ok());
+        assert!(udp.mapping(2, rss_hf::NONFRAG_IPV4_TCP).is_err());
+        udp.flags |= rss_hf::NONFRAG_IPV4_TCP;
+        assert!(udp.mapping(2, rss_hf::NONFRAG_IPV4_TCP).is_ok());
     }
 
     #[test]
     fn changed_and_failed_readback_invalidate_all_policy_clones() {
+        changed_readback::<{ rss_hf::NONFRAG_IPV4_TCP }>();
+        changed_readback::<{ rss_hf::NONFRAG_IPV4_UDP }>();
+    }
+
+    fn changed_readback<const FLOW: u64>() {
         for fail in [false, true] {
-            let expected = snapshot();
+            let mut expected = snapshot();
+            expected.flags = FLOW;
             let current = Arc::new(Mutex::new(Ok(expected.clone())));
-            let policy = TcpRssPolicy::create(
+            let policy = RssPolicy::<FLOW>::create(
                 0,
                 Ipv4Address::new(192, 0, 2, 1),
                 expected.clone(),
-                expected.mapping(2).unwrap(),
+                expected.mapping(2, FLOW).unwrap(),
                 Source::Injected(current.clone()),
             );
             let other = policy.clone();

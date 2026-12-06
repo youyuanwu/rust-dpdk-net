@@ -9,9 +9,20 @@ const LATE_PEER: Ipv4Address = Ipv4Address::new(10, 77, 0, 3);
 const RETA: [u16; 8] = [1, 0, 1, 1, 0, 0, 1, 0];
 
 fn reply_queue(remote: Ipv4Address, port: u16) -> u16 {
+    reference_reply_queue(&RSS_KEY_40, &RETA, remote, 8080, SERVER, port)
+}
+
+pub(super) fn reference_reply_queue(
+    key: &[u8],
+    reta: &[u16],
+    remote: Ipv4Address,
+    remote_port: u16,
+    local: Ipv4Address,
+    port: u16,
+) -> u16 {
     let mut tuple = Vec::from(remote.octets());
-    tuple.extend_from_slice(&SERVER.octets());
-    tuple.extend_from_slice(&8080u16.to_be_bytes());
+    tuple.extend_from_slice(&local.octets());
+    tuple.extend_from_slice(&remote_port.to_be_bytes());
     tuple.extend_from_slice(&port.to_be_bytes());
     let mut hash = 0u32;
     // Independent bit-by-bit oracle, not the production DPDK hash helper.
@@ -20,13 +31,12 @@ fn reply_queue(remote: Ipv4Address, port: u16) -> u16 {
             let mut window = 0u32;
             for offset in 0..32 {
                 let key_bit = bit + offset;
-                window =
-                    (window << 1) | u32::from((RSS_KEY_40[key_bit / 8] >> (7 - key_bit % 8)) & 1);
+                window = (window << 1) | u32::from((key[key_bit / 8] >> (7 - key_bit % 8)) & 1);
             }
             hash ^= window;
         }
     }
-    RETA[hash as usize & (RETA.len() - 1)]
+    reta[hash as usize & (reta.len() - 1)]
 }
 
 fn prepared(port: &RingPort, pool: Arc<MemPool>) -> dpdk_net::Result<PreparedWorkers> {
@@ -45,6 +55,7 @@ fn prepared(port: &RingPort, pool: Arc<MemPool>) -> dpdk_net::Result<PreparedWor
             RETA.to_vec(),
             2,
         )?),
+        udp_rss: None,
     })
 }
 
@@ -288,6 +299,20 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
         let registered = registered.clone();
         async move {
             let queue = ctx.queue_id;
+            assert_eq!(
+                UdpSocket::connect(
+                    &ctx.reactor,
+                    smoltcp::wire::IpEndpoint::new(PEER.into(), 9000),
+                    usize::MAX,
+                    usize::MAX,
+                    usize::MAX,
+                )
+                .err()
+                .unwrap()
+                .kind(),
+                std::io::ErrorKind::Unsupported,
+                "TCP RSS must not enable UDP clients",
+            );
             bridge_workers.spawn(&ctx.reactor);
             registered.fetch_add(1, Ordering::AcqRel);
             let _listener = TcpListener::bind(&ctx.reactor, 55000, 4096, 4096).unwrap();

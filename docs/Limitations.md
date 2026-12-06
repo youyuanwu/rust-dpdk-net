@@ -50,6 +50,16 @@ unsupported. Single-queue behavior is unchanged.
 See [the design and qualification](Design/TcpActiveOpen.md) and
 [#46](https://github.com/youyuanwu/rust-dpdk-net/issues/46).
 
+### Multi-Queue UDP Clients
+
+Fixed-peer IPv4 clients use `UdpSocket::connect` with an independent UDP RSS
+policy. `DpdkApp::udp_client_rss()` supports the qualified two-queue QEMU/virtio
+profile and may be combined with TCP RSS. Missing policies and unsupported PMDs
+return errors before socket allocation or transmission. Existing unrestricted
+UDP binds remain available but do not guarantee client reply placement.
+Peer changes, IPv6 RSS clients, and fragmented UDP are unsupported. See
+[UDP client semantics and qualification](Design/App.md#fixed-peer-udp-clients).
+
 ### Continuous Polling Overhead
 
 DPDK is poll-based, not interrupt-driven. CPU cores running the reactor are always at 100% utilization even when idle. There is no power-saving mode or interrupt coalescing.
@@ -58,7 +68,9 @@ DPDK is poll-based, not interrupt-driven. CPU cores running the reactor are alwa
 
 ### TCP-Focused
 
-The library is primarily designed for TCP workloads. UDP support is only partially implemented.
+UDP provides asynchronous datagram operations and RSS-aware fixed-peer IPv4
+clients. It has no automatic delivery acknowledgment, retransmission, or graceful
+flush; applications must handle packet loss and finish exchanges before closing.
 
 ### IPv6 Untested
 

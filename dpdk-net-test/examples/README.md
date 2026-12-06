@@ -9,6 +9,11 @@ echo peer, with actual RX-queue tracing and a changed-RSS failure case.
 See [the qualification procedure](../../docs/Design/TcpActiveOpen.md#native-qualification).
 Never select a management NIC.
 
+`udp_rss_client` exercises eight fixed-peer UDP clients, exact empty/odd/full-size
+datagrams, and changed-RSS rejection. On-link and routed qualification use a
+separate Linux UDP peer and independently verify actual RX queues.
+See [the TCP/UDP tool instructions](../../tests/e2e/tcp-rss/README.md).
+
 ## What it does
 
 - Binds to eth1 (10.0.0.5) using DPDK

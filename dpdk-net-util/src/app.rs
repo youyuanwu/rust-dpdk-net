@@ -9,7 +9,9 @@ use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
 use dpdk_net::device::{
     ArpFanout, DpdkDevice, Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4TcpRss,
 };
-use dpdk_net::runtime::{Reactor, ReactorHandle, TcpPortRegistry, TcpRssPolicy};
+use dpdk_net::runtime::{
+    Reactor, ReactorHandle, TcpPortRegistry, TcpRssPolicy, UdpPortRegistry, UdpRssPolicy,
+};
 
 use smoltcp::iface::{Config, Interface};
 use smoltcp::time::Instant;
@@ -48,6 +50,7 @@ struct PreparedWorkers {
     lcores: Vec<Lcore>,
     fragments: Option<FragmentSetup>,
     tcp_rss: Option<TcpRssPolicy>,
+    udp_rss: Option<UdpRssPolicy>,
 }
 
 struct WorkerSetup {
@@ -59,6 +62,7 @@ struct WorkerSetup {
     remaining_applications: AtomicUsize,
     remaining_workers: AtomicUsize,
     tcp: Option<TcpSetup>,
+    udp: Option<UdpSetup>,
     failed: AtomicBool,
     failure: Mutex<Option<String>>,
 }
@@ -66,6 +70,11 @@ struct WorkerSetup {
 struct TcpSetup {
     ports: TcpPortRegistry,
     rss: TcpRssPolicy,
+}
+
+struct UdpSetup {
+    ports: UdpPortRegistry,
+    rss: UdpRssPolicy,
 }
 
 impl WorkerSetup {
@@ -86,6 +95,9 @@ impl WorkerSetup {
         self.failed.store(true, Ordering::Release);
         if let Some(tcp) = &self.tcp {
             tcp.ports.close();
+        }
+        if let Some(udp) = &self.udp {
+            udp.ports.close();
         }
     }
 }
@@ -116,6 +128,7 @@ pub struct DpdkApp {
     rx_desc: u16,
     tx_desc: u16,
     tcp_active_open_rss: bool,
+    udp_client_rss: bool,
 }
 
 impl Default for DpdkApp {
@@ -135,6 +148,7 @@ impl DpdkApp {
             rx_desc: 1024,
             tx_desc: 1024,
             tcp_active_open_rss: false,
+            udp_client_rss: false,
         }
     }
 
@@ -176,6 +190,17 @@ impl DpdkApp {
     /// Single-queue operation needs no RSS policy and keeps its existing behavior.
     pub fn tcp_active_open_rss(mut self) -> Self {
         self.tcp_active_open_rss = true;
+        self
+    }
+
+    /// Opt in to fixed-peer IPv4 UDP clients on the QEMU/virtio RSS profile.
+    ///
+    /// Independent of TCP RSS. Requires in-process RSS, no overriding receive
+    /// rules, and stable configuration. Unsupported/unreadable profiles fail
+    /// before workers start. Existing unrestricted UDP binds do not gain
+    /// client reply-placement guarantees; use `UdpSocket::connect`.
+    pub fn udp_client_rss(mut self) -> Self {
+        self.udp_client_rss = true;
         self
     }
 
@@ -234,9 +259,14 @@ impl DpdkApp {
             .info()
             .expect("Failed to get device info");
         let reta_size = dev_info.reta_size as usize;
-        let rss_active = self.tcp_active_open_rss && num_queues > 1;
+        let tcp_active = self.tcp_active_open_rss && num_queues > 1;
+        let udp_active = self.udp_client_rss && num_queues > 1;
+        let rss_active = tcp_active || udp_active;
         if rss_active && reta_size == 0 {
-            panic!("TCP active opens require a qualified RSS-capable device");
+            if tcp_active {
+                panic!("TCP active opens require a qualified RSS-capable device");
+            }
+            panic!("UDP clients require a qualified RSS-capable device");
         }
 
         // Create mempool
@@ -251,7 +281,13 @@ impl DpdkApp {
 
         // Configure ethernet device with RSS if supported
         let eth_conf = if rss_active {
-            let mut conf = EthConf::new().rss_with_hash(rss_hf::NONFRAG_IPV4_TCP);
+            let flags = rss_hf::NONFRAG_IPV4_TCP
+                | if udp_active {
+                    rss_hf::NONFRAG_IPV4_UDP
+                } else {
+                    0
+                };
+            let mut conf = EthConf::new().rss_with_hash(flags);
             conf.rss_key = Some(dpdk_net::api::rte::eth::RSS_KEY_40.to_vec());
             conf
         } else if reta_size > 0 && num_queues > 1 {
@@ -300,8 +336,17 @@ impl DpdkApp {
                     gateway,
                     lcores,
                     fragments: None,
-                    tcp_rss: if rss_active {
+                    tcp_rss: if tcp_active {
                         Some(TcpRssPolicy::query(
+                            self.port_id,
+                            ip_addr,
+                            u16::try_from(num_queues)?,
+                        )?)
+                    } else {
+                        None
+                    },
+                    udp_rss: if udp_active {
+                        Some(UdpRssPolicy::query(
                             self.port_id,
                             ip_addr,
                             u16::try_from(num_queues)?,
@@ -376,6 +421,21 @@ impl DpdkApp {
         } else {
             None
         };
+        let udp = if let Some(policy) = prepared.udp_rss {
+            if policy.domain() != (prepared.port_id, prepared.ip, u16::try_from(num_queues)?) {
+                return Err("UDP RSS policy does not match application workers".into());
+            }
+            Some(UdpSetup {
+                ports: UdpPortRegistry::new(
+                    prepared.port_id,
+                    prepared.ip,
+                    u16::try_from(num_queues)?,
+                )?,
+                rss: policy,
+            })
+        } else {
+            None
+        };
         let setup = Arc::new(WorkerSetup {
             port_id: prepared.port_id,
             pool: prepared.pool,
@@ -385,6 +445,7 @@ impl DpdkApp {
             remaining_applications: AtomicUsize::new(num_queues),
             remaining_workers: AtomicUsize::new(num_queues),
             tcp,
+            udp,
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),
         });
@@ -527,13 +588,22 @@ impl DpdkApp {
             .add_default_ipv4_route(setup.gateway)
             .unwrap();
 
-        if let Some(tcp) = &setup.tcp {
+        let reactor = if let Some(tcp) = &setup.tcp {
             Reactor::new_with_tcp_ports(device, iface, tcp.ports.clone())
                 .expect("Failed to attach TCP port registry")
                 .with_tcp_rss(tcp.rss.clone())
                 .expect("Failed to attach TCP RSS policy")
         } else {
             Reactor::new(device, iface)
+        };
+        if let Some(udp) = &setup.udp {
+            reactor
+                .with_udp_ports(udp.ports.clone())
+                .expect("Failed to attach UDP port registry")
+                .with_udp_rss(udp.rss.clone())
+                .expect("Failed to attach UDP RSS policy")
+        } else {
+            reactor
         }
     }
 
@@ -600,6 +670,8 @@ impl DpdkApp {
                     if !setup.drained() {
                         let reason = if handle.tcp_group_closed() {
                             "closed TCP group admission"
+                        } else if handle.udp_group_closed() {
+                            "closed UDP group admission"
                         } else {
                             "reactor exited unexpectedly"
                         };
@@ -607,7 +679,10 @@ impl DpdkApp {
                     }
                 }
                 _ = async {
-                    while !setup.failed.load(Ordering::Acquire) && !handle.tcp_group_closed() {
+                    while !setup.failed.load(Ordering::Acquire)
+                        && !handle.tcp_group_closed()
+                        && !handle.udp_group_closed()
+                    {
                         tokio::task::yield_now().await;
                     }
                 } => {

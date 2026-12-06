@@ -13,8 +13,8 @@ use dpdk_net_util::bridge::{BridgeError, DpdkBridge};
 use smoltcp::iface::{Config, Interface};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
-    EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpProtocol, Ipv4Address,
-    Ipv4Packet, TcpPacket,
+    EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpEndpoint, IpProtocol,
+    Ipv4Address, Ipv4Packet, TcpPacket,
 };
 use std::cell::Cell;
 use std::future::{Future, poll_fn};
@@ -94,6 +94,19 @@ async fn multiqueue_active_opens_are_rejected(pool: &Arc<MemPool>) -> dpdk_net::
             });
             let reactor = Reactor::new(device, iface);
             let handle = reactor.handle();
+            assert_eq!(
+                UdpSocket::connect(
+                    &handle,
+                    IpEndpoint::new(PEER_IP.into(), 9000),
+                    usize::MAX,
+                    usize::MAX,
+                    usize::MAX,
+                )
+                .err()
+                .unwrap()
+                .kind(),
+                std::io::ErrorKind::Unsupported,
+            );
             for local_port in [0, FIRST_PORT] {
                 assert!(matches!(
                     TcpStream::connect(
@@ -200,6 +213,21 @@ fn tcp_ports_and_bridge_cancellation() -> dpdk_net::Result<()> {
         assert!(matches!(listen(FIRST_PORT), Err(ListenError::AddrInUse)));
         assert!(matches!(connect(FIRST_PORT), Err(ConnectError::AddrInUse)));
         let udp = UdpSocket::bind(&handle, FIRST_PORT + 1, 1, 1, 64).unwrap();
+        let peer = IpEndpoint::new(remote, 9000);
+        let connected = UdpSocket::connect(&handle, peer, 1, 1, 64).unwrap();
+        assert_eq!(connected.endpoint().port, FIRST_PORT);
+        assert_eq!(connected.peer_endpoint(), Some(peer));
+        assert!(
+            connected
+                .send_to(b"wrong", IpEndpoint::new(remote, 9001))
+                .await
+                .is_err()
+        );
+        assert!(connected.send(&[0; 65]).await.is_err());
+        connected.close();
+        assert_eq!(connected.peer_endpoint(), None);
+        drop(UdpSocket::bind(&handle, FIRST_PORT, 1, 1, 64).unwrap());
+        drop(connected);
         let first = connect(0).unwrap();
         assert_eq!(next_syn(&port).await, FIRST_PORT + 1);
         assert!(matches!(

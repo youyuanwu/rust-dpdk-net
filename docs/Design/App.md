@@ -87,6 +87,42 @@ before crossing the C lcore callback boundary. See [TCP active opens](TcpActiveO
 If worker launch fails, the runner cancels the group and joins only the lcores it
 successfully launched; pre-existing work on a busy lcore is not joined.
 
+## Fixed-Peer UDP Clients
+
+`DpdkApp::udp_client_rss()` independently enables IPv4 UDP full-tuple RSS on the
+qualified QEMU/virtio profile. It can be combined with `tcp_active_open_rss()`.
+TCP and UDP policies share snapshot validation and Toeplitz/RETA lookup but are
+different types; enabling TCP does not enable UDP client allocation.
+
+Inside a worker, `UdpSocket::connect(&ctx.reactor, peer, rx_packets, tx_packets,
+max_packet_size)` synchronously reserves an exclusive ephemeral UDP port whose
+remote-to-local tuple maps to that worker, then binds the destination-selected
+local address. No handshake or packet is sent by `connect`. `send`/`recv` use
+the fixed peer; `send_to` rejects a different peer and `recv_from` filters foreign
+IP/port tuples before checking truncation. Filtering is bounded and yields.
+
+The runner shares separate TCP and UDP port registries. UDP binds exclude
+connected client ports, but TCP may use the same numeric port. UDP close/drop
+immediately discard queued datagrams and release reservations, without TCP's
+TIME_WAIT retention. Existing unrestricted `bind`/`send_to` behavior remains
+available; it does not gain outbound reply-placement guarantees.
+
+Connected clients support unicast IPv4 and unfragmented datagrams up to 1472
+bytes at a 1500-byte IP MTU. Device Ethernet frame capacity includes the separate
+14-byte header so full-size IP packets do not get dropped as oversized.
+UDP has no delivery acknowledgment, retry, or graceful flush. Applications must
+finish their exchanges before closing and handle missing replies themselves;
+the runner still imposes no timeout.
+
+Native qualification on 2026-12-06 used DPDK 23.11.7, QEMU 8.2.2, in-process
+virtio RSS, vhost off, and two queues. Both on-link and routed cases ran eight
+simultaneous clients (four per worker), each exchanging 1,049,544 exact payload
+bytes in 716 datagrams, including empty, odd-sized, and 1472-byte packets.
+An independent verifier checked every actual RX queue against the read-back
+40-byte key and full RETA. Changed-RSS rejection was verified after traffic on
+both queues, before a new socket or datagram. This is not physical-NIC or
+arbitrary-version qualification. See the [manual tools](../../tests/e2e/tcp-rss/README.md).
+
 ## Multi-Queue ARP
 
 `DpdkApp` creates one `ArpFanout` endpoint per queue. Queue zero forwards bounded

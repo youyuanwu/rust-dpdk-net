@@ -3,7 +3,7 @@ use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Address, Ipv4Packet,
-    TcpPacket,
+    TcpPacket, UdpPacket,
 };
 use std::sync::Arc;
 
@@ -196,7 +196,7 @@ impl DpdkDevice {
         }
     }
 
-    fn trace_tcp_ingress(&self, bytes: &[u8]) {
+    fn trace_transport_ingress(&self, bytes: &[u8]) {
         if !tracing::enabled!(tracing::Level::TRACE) {
             return;
         }
@@ -209,7 +209,21 @@ impl DpdkDevice {
         let Ok(ip) = Ipv4Packet::new_checked(ethernet.payload()) else {
             return;
         };
-        if ip.next_header() != IpProtocol::Tcp || ip.more_frags() || ip.frag_offset() != 0 {
+        if ip.more_frags() || ip.frag_offset() != 0 {
+            return;
+        }
+        if ip.next_header() == IpProtocol::Udp {
+            if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
+                tracing::trace!(
+                    port = self.rxq.port_id(), queue = self.rxq.queue_id(),
+                    source = %ip.src_addr(), destination = %ip.dst_addr(),
+                    source_port = udp.src_port(), destination_port = udp.dst_port(),
+                    payload = udp.payload().len(), "UDP wire ingress"
+                );
+            }
+            return;
+        }
+        if ip.next_header() != IpProtocol::Tcp {
             return;
         }
         let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
@@ -317,7 +331,7 @@ impl Device for DpdkDevice {
             let packet = match source {
                 IngressSource::Network => {
                     if let Some(mbuf) = self.rx_batch.pop() {
-                        self.trace_tcp_ingress(mbuf.data());
+                        self.trace_transport_ingress(mbuf.data());
                         if let Some(ingress) = &mut self.fragments
                             && is_fragment(mbuf.data())
                         {
@@ -382,7 +396,7 @@ impl Device for DpdkDevice {
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
-        caps.max_transmission_unit = self.mtu;
+        caps.max_transmission_unit = self.mtu + EthernetFrame::<&[u8]>::header_len();
         caps.medium = Medium::Ethernet;
         caps
     }
