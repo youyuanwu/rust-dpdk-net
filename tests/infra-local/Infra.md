@@ -139,14 +139,6 @@ DHCP leases and requires both VMs. CI waits for SSH and cloud-init completion, t
 reuses a validated inventory. See [e2e readiness](../e2e/README.md#local-kvm-inventory-and-readiness)
 for the manual readiness check.
 
-Plan-only networking regressions use mocked providers and create no VMs
-(Terraform 1.7 or newer):
-
-```bash
-terraform -chdir=tests/infra-local init -input=false
-terraform -chdir=tests/infra-local test -no-color -parallelism=1
-```
-
 ## Prerequisites
 
 ### Install Required Packages

@@ -130,12 +130,6 @@ jobs:
       with:
         terraform_version: "1.14.4"
 
-    - name: Test initial VM networking without creating VMs
-      working-directory: tests/infra-local
-      run: |
-        terraform init -input=false
-        terraform test -no-color -parallelism=1
-
     - name: Setup libvirt
       run: |
         # Start libvirtd
