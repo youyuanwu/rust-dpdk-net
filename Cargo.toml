@@ -15,7 +15,7 @@ package.license = "MIT"
 
 [workspace.dependencies]
 arc-swap = "1.9"
-rtrb = "0.3"
+rtrb = "0.4"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
