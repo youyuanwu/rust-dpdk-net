@@ -101,7 +101,8 @@ The main library providing safe Rust abstractions over DPDK and smoltcp integrat
 |------|---------|
 | [dpdk_device.rs](../dpdk-net/src/tcp/dpdk_device.rs) | `DpdkDevice` - smoltcp `Device` trait implementation |
 | [arp.rs](../dpdk-net/src/device/arp.rs) | `ArpFanout` - Bounded actual-reply distribution from queue zero |
-| [async_net/mod.rs](../dpdk-net/src/tcp/async_net/mod.rs) | `Reactor` - Async polling loop driving smoltcp |
+| [reactor.rs](../dpdk-net/src/runtime/reactor.rs) | `Reactor` - Bounded network processing, readiness and deadlines |
+| [sockets.rs](../dpdk-net/src/runtime/sockets.rs) | `ReactorHandle` - Socket ownership and cleanup |
 | [async_net/socket.rs](../dpdk-net/src/tcp/async_net/socket.rs) | `TcpStream`, `TcpListener` - Async TCP sockets with `futures_io::AsyncRead`/`AsyncWrite` |
 
 ### 3. `dpdk-net-util` - Application Framework & HTTP Client
@@ -110,7 +111,10 @@ Shared utilities: `DpdkApp` (lcore-based application runner), `WorkerContext`, H
 
 | File | Purpose |
 |------|---------|---|
-| [app.rs](../dpdk-net-util/src/app.rs) | `DpdkApp` - Builder and multi-lcore runner |
+| [app.rs](../dpdk-net-util/src/app.rs) | `DpdkApp` - Builder and application entry point |
+| [setup.rs](../dpdk-net-util/src/app/setup.rs) | Device setup, RSS and queue resources |
+| [group.rs](../dpdk-net-util/src/app/group.rs) | Lcore launch, lifecycle barriers and failure handling |
+| [worker.rs](../dpdk-net-util/src/app/worker.rs) | Per-lcore runtime driving the [application scope](../dpdk-net-util/src/app/scope.rs) and [polling driver](../dpdk-net-util/src/app/polling.rs) |
 | [context.rs](../dpdk-net-util/src/context.rs) | `WorkerContext` - Per-lcore context (reactor, queue_id, etc.) |
 | [client.rs](../dpdk-net-util/src/client.rs) | `DpdkHttpClient` - High-level HTTP client |
 | [connection.rs](../dpdk-net-util/src/connection.rs) | `Connection` - Persistent HTTP/1.1 or HTTP/2 connection |

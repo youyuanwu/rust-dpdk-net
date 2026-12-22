@@ -45,11 +45,10 @@ moderation are separate tuning options, not part of this change.
 
 ## Runtime integration
 
-By default the [reactor](../../dpdk-net/src/runtime/reactor.rs) polls bounded ingress,
-runs egress, flushes TX, cleans up orphaned sockets and wakes itself on every
-yield. The [worker](../../dpdk-net-util/src/app.rs) also continuously yields
-while watching for group failure. Waiting modes replace both self-waking loops
-with one future at the root of the worker's current-thread runtime.
+All modes share the [worker runtime](../../dpdk-net-util/src/app/worker.rs).
+It polls local work, runs one bounded [reactor turn](../../dpdk-net/src/runtime/reactor.rs)
+and delegates the idle decision to the [polling driver](../../dpdk-net-util/src/app/polling.rs).
+Only the waiting modes arm RX and check for additional work before parking.
 
 - **`dpdk-net-sys` and `dpdk-net`:** expose the required ethdev and epoll
   calls through [bindings](../../dpdk-net-sys/build.rs) and safe
@@ -173,7 +172,7 @@ reason to poll, not evidence that a packet is still queued.
 4. If still idle, await RX, software work, the earliest deadline or shutdown.
    On every exit after enable, including work found by the recheck, run the
    driver's finish sequence, reset the idle count and recheck actual work.
-   The worker-local [IdleWait](../../dpdk-net-util/src/app/polling.rs) owns
+   The worker-local [IdleWait](../../dpdk-net-util/src/app/interrupt.rs) owns
    the idle counter, RX registration, armed state and timer across turns.
 
 ## Wake sources beyond the NIC
@@ -197,7 +196,7 @@ which drains queued frames before observing disconnection exactly once.
 Neither the producer nor the reactor needs a
 table of peer wakers or a stable task identity across waits.
 
-The [worker lifecycle](../../dpdk-net-util/src/app/polling.rs) broadcasts
+The [worker group](../../dpdk-net-util/src/app/group.rs) broadcasts
 startup, draining and failure through a Tokio watch channel. Its retained
 phase also covers late subscribers. TCP and UDP admission can close separately
 when a worker lease or reactor is dropped. On first closure,
@@ -227,7 +226,7 @@ teardown. Apply the same ordering to cancellation and partial startup.
 
 1. **Test seams:** pass a single monotonic clock to the turn, deadline
    calculation and timer wait. Pausing Tokio time alone does not advance
-   `std::time::Instant::now()`. Inject an interrupt source at `run_prepared`
+   `std::time::Instant::now()`. Inject an interrupt source through `PreparedWorkers`
    before descriptor validation. [Ring fixtures](MultiQueueTesting.md) lack
    hardware RX interrupts; substitute a fake source, not a production bypass.
    Model both maskable VFIO events and external completion channels.

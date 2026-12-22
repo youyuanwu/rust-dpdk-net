@@ -1,16 +1,33 @@
+use super::interrupt::Interrupt;
+use super::setup::{FragmentSetup, PreparedWorkers};
 use super::*;
-use dpdk_net::api::rte::eth::RSS_KEY_40;
-use dpdk_net::device::{Ipv4Reassembler, Ipv4ReassemblyConfig};
+use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40};
+use dpdk_net::api::rte::lcore::Lcore;
+use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
+use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
+use dpdk_net::device::{
+    ArpFanout, DpdkDevice, Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4Reassembler,
+    Ipv4ReassemblyConfig, Ipv4TcpRss,
+};
+use dpdk_net::runtime::{Reactor, ReactorHandle, TcpRssPolicy, UdpRssPolicy};
 use dpdk_net::socket::TcpListener;
 use dpdk_net_test::eal::init_eal;
 use dpdk_net_test::ring::{Packet, RingPort};
 use dpdk_net_test::watchdog::Watchdog;
-use smoltcp::iface::SocketSet;
+use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, RxToken, TxToken};
 use smoltcp::socket::tcp;
-use smoltcp::wire::{EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket};
-use std::sync::atomic::AtomicBool;
+use smoltcp::time::Instant;
+use smoltcp::wire::{
+    EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpProtocol, Ipv4Packet,
+    TcpPacket,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant as WallInstant};
+use tokio::runtime::Builder;
 
 mod tcp_rss;
 mod udp_rss;
@@ -375,7 +392,7 @@ fn sleeping_owner_expires_fragments_after_callback_returns(
     // Neither queue receives a notification. Queue zero's own deadline must
     // release the retained packet while queue one's callback keeps it alive.
     let pool = pool.clone();
-    DpdkApp::run_prepared(prepared, move |ctx| {
+    WorkerGroup::run(prepared, move |ctx| {
         let pool = pool.clone();
         async move {
             if ctx.queue_id == 1 {
@@ -683,7 +700,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
     let wrong = Arc::new(Ipv4TcpRss::new(&RSS_KEY_40, vec![0; 128], 1)?);
     let invalid = prepare_software_model(&server, pool.clone(), wrong)?;
     assert!(
-        DpdkApp::run_prepared(invalid, |_| async {
+        WorkerGroup::run(invalid, |_| async {
             panic!("Invalid steering launched an application worker");
         })
         .is_err()
@@ -698,7 +715,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
         .reassembly
         .reserve_mbufs = u32::MAX;
     assert!(
-        DpdkApp::run_prepared(invalid_pool, |_| async {
+        WorkerGroup::run(invalid_pool, |_| async {
             panic!("Invalid pool limits launched an application worker");
         })
         .is_err()
@@ -737,7 +754,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
         })
     };
     let reports = served.clone();
-    DpdkApp::run_prepared(prepared, move |ctx| {
+    WorkerGroup::run(prepared, move |ctx| {
         let ready = ready.clone();
         let zero_finished = zero_finished.clone();
         let finished = finished.clone();

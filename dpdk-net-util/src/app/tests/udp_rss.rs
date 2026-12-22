@@ -198,7 +198,7 @@ pub(super) fn clients_follow_udp_reverse_tuples(
         std::thread::spawn(move || fabric.run(pool, remote, finished))
     };
     let registered = Arc::new(AtomicUsize::new(0));
-    let result = DpdkApp::run_prepared(workers, move |ctx| {
+    let result = WorkerGroup::run(workers, move |ctx| {
         let registered = registered.clone();
         async move {
             let endpoint = IpEndpoint::new(remote.into(), SERVICE);

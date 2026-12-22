@@ -2,28 +2,30 @@
 
 High-level application framework using DPDK's native lcore threading model. Each lcore gets its own RX/TX queue, smoltcp network stack, and tokio runtime.
 
-Crate: [`dpdk-net-util`](../../dpdk-net-util/src/app.rs) (`DpdkApp`, `WorkerContext`)  
+Crate: `dpdk-net-util` ([`DpdkApp`](../../dpdk-net-util/src/app.rs), [`WorkerContext`](../../dpdk-net-util/src/context.rs))
+
 Tests: [`app_echo_test.rs`](../../dpdk-net-test/tests/app_echo_test.rs), [`axum_client_test.rs`](../../dpdk-net-test/tests/axum_client_test.rs), [`tonic_grpc_test.rs`](../../dpdk-net-test/tests/tonic_grpc_test.rs), and all async tests in `dpdk-net-test/tests/`
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                         DpdkApp                                 │
-│   ┌─────────────────────────────────────────────────────────┐   │
-│   │  EthDev Setup │ smoltcp Interface │ Reactor per Lcore   │   │
-│   └─────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
-                               │
-                               ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                       Lcore Layer                               │
-│   Main Lcore (0)  │  Worker 1  │  Worker 2  │  Worker N         │
-│   [runs queue 0]  │ [queue 1]  │ [queue 2]  │  [queue N]        │
-└─────────────────────────────────────────────────────────────────┘
-```
+Initialize EAL before calling `run()`. Each enabled lcore owns one RX/TX queue
+pair. Only the prepared queue resources and shared configuration cross threads;
+the runtime, reactor, application future and sockets are created on the owner.
 
-Lcore count determines queue count (1:1 mapping). EAL must be initialized before calling `run()`.
+| Layer | Responsibility |
+| --- | --- |
+| [Device setup](../../dpdk-net-util/src/app/setup.rs) | Configure the port, mempool, RSS and queue endpoints. Keep the device alive until the group joins. |
+| [Worker group](../../dpdk-net-util/src/app/group.rs) | Launch and join lcores, coordinate barriers, and propagate failure. |
+| [Worker runtime](../../dpdk-net-util/src/app/worker.rs) | Run one current-thread Tokio runtime per lcore. All polling modes share the same scheduling loop. |
+| [Application scope](../../dpdk-net-util/src/app/scope.rs) | Own the `LocalSet`, cancel tasks and drain sockets. |
+| [Polling driver](../../dpdk-net-util/src/app/polling.rs) | Decide whether to self-wake or [wait for RX and deadlines](../../dpdk-net-util/src/app/interrupt.rs). |
+| [Network reactor](../../dpdk-net/src/runtime/reactor.rs) | Drive bounded smoltcp turns and expose readiness and deadlines without depending on Tokio. |
+| [Socket ownership](../../dpdk-net/src/runtime/sockets.rs) | Retain TCP/UDP port leases and reclaim retired sockets. |
+
+Workers move through `Starting -> Running -> Draining -> Finished` together.
+The last arrival releases each barrier; failure releases waiters even if a
+worker never launched. Every runtime polls local work before networking so a
+write gets an egress turn before the worker can sleep.
 
 ## Usage
 
@@ -65,9 +67,9 @@ Dropping TCP handles transfers cleanup to the reactor. After abandoned sockets
 and buffered TX drain, any still-owned entries fail the group with an explicit
 retained-socket error. Late drops safely remove their entries after reactor stop.
 
-The reactor is polled independently of the application task scope. Callback
-completion triggers group shutdown; a separate worker-completion counter tracks
-socket and buffered-TX cleanup. Every reactor keeps polling until all workers
+The reactor is polled independently of the application task scope. The last
+callback starts group shutdown; the final barrier tracks socket and buffered-TX
+cleanup. Every reactor keeps polling until all workers
 finish cleanup, then the device is closed. There is no application or cleanup
 timeout. Normal TCP timers still apply, and a peer that never completes an existing
 FIN exchange can keep cleanup waiting.

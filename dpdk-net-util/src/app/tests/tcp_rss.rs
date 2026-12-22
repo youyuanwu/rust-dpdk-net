@@ -292,7 +292,7 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
         let finished = finished.clone();
         std::thread::spawn(move || fabric.run(finished))
     };
-    let result = DpdkApp::run_prepared(prepared, move |ctx| {
+    let result = WorkerGroup::run(prepared, move |ctx| {
         let zero_finished = zero_finished.clone();
         let seen_cancel = seen_cancel.clone();
         let bridge = bridge.clone();
@@ -450,7 +450,7 @@ pub(super) fn group_shutdown_cancels_tasks_and_reports_escaped_sockets() -> dpdk
     let zero_finished = Arc::new(AtomicBool::new(false));
     let probe_requested = Arc::new(AtomicBool::new(false));
     let probe_finished = Arc::new(AtomicBool::new(false));
-    let result = DpdkApp::run_prepared(workers, move |ctx| {
+    let result = WorkerGroup::run(workers, move |ctx| {
         let dropped = dropped.clone();
         let zero_finished = zero_finished.clone();
         let probe_requested = probe_requested.clone();
@@ -584,7 +584,7 @@ pub(super) fn busy_worker_launch_does_not_join_unrelated_work() -> dpdk_net::Res
     let busy = BusyWorker { lcore, release };
     let called = Arc::new(AtomicBool::new(false));
     let report = called.clone();
-    let result = DpdkApp::run_prepared(workers, move |_| {
+    let result = WorkerGroup::run(workers, move |_| {
         report.store(true, Ordering::Release);
         async {}
     });
@@ -643,7 +643,7 @@ pub(super) fn unsupported_startup_and_worker_panic_fail_closed() -> dpdk_net::Re
     assert!(message.contains("qualified RSS-capable device"));
     assert!(!called.load(Ordering::Acquire));
     let ready = Arc::new(AtomicBool::new(false));
-    let result = DpdkApp::run_prepared(prepared(&port, pool.clone())?, move |ctx| {
+    let result = WorkerGroup::run(prepared(&port, pool.clone())?, move |ctx| {
         let ready = ready.clone();
         async move {
             if ctx.queue_id == 0 {
@@ -666,7 +666,7 @@ pub(super) fn unsupported_startup_and_worker_panic_fail_closed() -> dpdk_net::Re
     let ready = Arc::new(AtomicBool::new(false));
     let task_dropped = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
     let report = task_dropped.clone();
-    let result = DpdkApp::run_prepared(prepared(&port, pool.clone())?, move |ctx| {
+    let result = WorkerGroup::run(prepared(&port, pool.clone())?, move |ctx| {
         let ready = ready.clone();
         let task_dropped = task_dropped.clone();
         async move {
