@@ -3,6 +3,8 @@
 use super::PollMode;
 use dpdk_net::api::rte::eth::EthDev;
 use dpdk_net::api::rte::interrupt::{ArmResult, RxInterrupt};
+#[cfg(test)]
+use dpdk_net_test::ring::{RingInterrupt, RingPort};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, RawFd};
@@ -13,7 +15,21 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::time::{Instant, Sleep, sleep_until};
 
+// A PMD can discard an entire burst and return zero with packets still queued
+// from before arming. Those packets need not generate another interrupt.
+const MAX_IDLE_WAIT: Duration = Duration::from_millis(10);
+
 impl PollMode {
+    fn idle_threshold(self) -> Option<NonZeroU32> {
+        match self {
+            Self::Busy => None,
+            Self::Interrupt => Some(NonZeroU32::MIN),
+            Self::Adaptive {
+                idle_poll_threshold,
+            } => Some(idle_poll_threshold),
+        }
+    }
+
     /// Register queues on the main lcore before distributing them to workers.
     ///
     /// # Safety
@@ -23,12 +39,8 @@ impl PollMode {
         self,
         dev: &EthDev,
     ) -> dpdk_net::Result<Option<Vec<Interrupt>>> {
-        let threshold = match self {
-            Self::Busy => return Ok(None),
-            Self::Interrupt => NonZeroU32::MIN,
-            Self::Adaptive {
-                idle_poll_threshold,
-            } => idle_poll_threshold,
+        let Some(threshold) = self.idle_threshold() else {
+            return Ok(None);
         };
         let queues = unsafe { RxInterrupt::register_port(dev)? };
         Ok(Some(
@@ -37,6 +49,25 @@ impl PollMode {
                 .map(|rx| Interrupt {
                     threshold,
                     source: Source::Native(rx),
+                })
+                .collect(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn register_ring(
+        self,
+        port: &mut RingPort,
+    ) -> dpdk_net::Result<Option<Vec<Interrupt>>> {
+        let Some(threshold) = self.idle_threshold() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            port.enable_rx_interrupts()?
+                .into_iter()
+                .map(|rx| Interrupt {
+                    threshold,
+                    source: Source::Ring(rx),
                 })
                 .collect(),
         ))
@@ -51,11 +82,11 @@ pub(in crate::app) struct Interrupt {
 }
 
 /// Tokio watches the private epoll fd, never the PMD's notification fd.
-/// Ring tests substitute a socket because the ring PMD has no RX interrupts.
+/// The ring fixture supplies a queue-local eventfd instead of a PMD vector.
 enum Source {
     Native(RxInterrupt),
     #[cfg(test)]
-    Ring(std::os::unix::net::UnixDatagram),
+    Ring(RingInterrupt),
 }
 
 impl AsRawFd for Source {
@@ -63,7 +94,7 @@ impl AsRawFd for Source {
         match self {
             Self::Native(rx) => rx.as_raw_fd(),
             #[cfg(test)]
-            Self::Ring(socket) => socket.as_raw_fd(),
+            Self::Ring(rx) => rx.as_raw_fd(),
         }
     }
 }
@@ -75,7 +106,10 @@ impl Source {
                 .arm()
                 .map_err(|e| format!("Arm RX interrupt: {e}").into()),
             #[cfg(test)]
-            Self::Ring(_) => Ok(ArmResult::Armed),
+            Self::Ring(rx) => {
+                rx.arm()?;
+                Ok(ArmResult::Armed)
+            }
         }
     }
 
@@ -85,13 +119,10 @@ impl Source {
                 .finish()
                 .map_err(|e| format!("Finish RX interrupt: {e}").into()),
             #[cfg(test)]
-            Self::Ring(socket) => loop {
-                match socket.recv(&mut [0]) {
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-                    Err(e) => return Err(e.into()),
-                }
-            },
+            Self::Ring(rx) => {
+                rx.finish()?;
+                Ok(())
+            }
         }
     }
 
@@ -118,7 +149,7 @@ pub(super) struct IdleWait {
 
 impl IdleWait {
     pub(super) fn new(interrupt: Interrupt) -> dpdk_net::Result<Self> {
-        // The source owns the same epoll fd (or test socket) until into_inner.
+        // The source owns the same epoll fd (or test eventfd) until into_inner.
         let rx = unsafe { AsyncFd::register_with_interest(interrupt.source, Interest::READABLE) }?;
         Ok(Self {
             rx,
@@ -162,17 +193,14 @@ impl IdleWait {
         if self.rx.poll_read_ready(cx)?.is_ready() {
             return Poll::Ready(Ok(()));
         }
-        let Some(delay) = delay else {
-            return Poll::Pending;
-        };
+        let delay = delay.unwrap_or(MAX_IDLE_WAIT).min(MAX_IDLE_WAIT);
+        if delay.is_zero() {
+            return Poll::Ready(Ok(()));
+        }
         let timer = self
             .timer
             .get_or_insert_with(|| Box::pin(sleep_until(now + delay)));
-        if delay.is_zero() || timer.as_mut().poll(cx).is_ready() {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
+        timer.as_mut().poll(cx).map(Ok)
     }
 
     pub(super) fn resume(&mut self, cx: &mut Context<'_>) -> dpdk_net::Result<()> {
@@ -198,23 +226,6 @@ impl IdleWait {
     }
 }
 
-impl Interrupt {
-    #[cfg(test)]
-    pub(in crate::app) fn ring(
-        threshold: NonZeroU32,
-    ) -> std::io::Result<(Self, std::os::unix::net::UnixDatagram)> {
-        let (socket, sender) = std::os::unix::net::UnixDatagram::pair()?;
-        socket.set_nonblocking(true)?;
-        Ok((
-            Self {
-                threshold,
-                source: Source::Ring(socket),
-            },
-            sender,
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,9 +233,39 @@ mod tests {
     use std::task::Waker;
 
     #[tokio::test]
+    async fn silent_rx_rechecks_at_the_earlier_of_safety_and_reactor_deadlines()
+    -> dpdk_net::Result<()> {
+        let (rx, _signal) = RingInterrupt::pair()?;
+        let mut idle = IdleWait::new(Interrupt {
+            threshold: NonZeroU32::MIN,
+            source: Source::Ring(rx),
+        })?;
+        let early = Duration::from_millis(2);
+        for (delay, expected) in [
+            (None, MAX_IDLE_WAIT),
+            (Some(Duration::from_secs(60)), MAX_IDLE_WAIT),
+            (Some(early), early),
+        ] {
+            assert!(idle.try_arm(false)?);
+            let now = Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                poll_fn(|cx| idle.poll_wait(cx, now, delay)),
+            )
+            .await??;
+            assert_eq!(idle.timer.as_ref().unwrap().deadline(), now + expected);
+            idle.resume(&mut Context::from_waker(Waker::noop()))?;
+        }
+        idle.close()
+    }
+
+    #[tokio::test]
     async fn idle_wait_counts_consecutive_turns_and_resets_after_wake() -> dpdk_net::Result<()> {
-        let (interrupt, signal) = Interrupt::ring(NonZeroU32::new(2).unwrap())?;
-        let mut idle = IdleWait::new(interrupt)?;
+        let (rx, signal) = RingInterrupt::pair()?;
+        let mut idle = IdleWait::new(Interrupt {
+            threshold: NonZeroU32::new(2).unwrap(),
+            source: Source::Ring(rx),
+        })?;
         idle.probe()?;
         assert!(!idle.try_arm(false)?);
         assert!(!idle.try_arm(true)?);
@@ -234,12 +275,10 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let now = Instant::now();
         assert!(idle.poll_wait(&mut cx, now, None)?.is_pending());
-        signal.send(&[1])?;
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            poll_fn(|cx| idle.poll_wait(cx, now, None)),
-        )
-        .await??;
+        signal.notify()?;
+        // Wait for the descriptor itself so the safety timer cannot mask a missed wake.
+        drop(tokio::time::timeout(Duration::from_secs(1), idle.rx.readable()).await??);
+        assert!(idle.poll_wait(&mut cx, now, None)?.is_ready());
         idle.resume(&mut cx)?;
 
         assert!(!idle.try_arm(false)?);

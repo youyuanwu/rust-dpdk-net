@@ -1,6 +1,5 @@
 use super::network::{FragmentSetup, NetworkSetup};
 use super::runner::run_workers;
-use super::worker::Interrupt;
 use super::*;
 use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40};
 use dpdk_net::api::rte::lcore::Lcore;
@@ -376,15 +375,13 @@ fn buffered_fragments_progress_during_tx_backpressure(
 }
 
 fn sleeping_owner_expires_fragments_after_callback_returns(
-    port: &RingPort,
+    port: &mut RingPort,
     pool: &Arc<MemPool>,
     rss: Arc<Ipv4TcpRss>,
 ) -> dpdk_net::Result<()> {
     let available = pool.avail_count();
     let mut setup = prepare_software_model(port, pool.clone(), rss)?;
-    let (zero, _signal_zero) = Interrupt::ring(std::num::NonZeroU32::MIN)?;
-    let (one, _signal_one) = Interrupt::ring(std::num::NonZeroU32::MIN)?;
-    setup.interrupts = Some(vec![zero, one]);
+    setup.interrupts = PollMode::Interrupt.register_ring(port)?;
     let fragments = split_ipv4(&tcp_frame(50009, setup.mac), 24, 1300);
     port.rx[0]
         .enqueue(Packet::new(pool, &fragments[0])?)
@@ -731,7 +728,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
     device_ingress_contracts(&server, &pool, rss.clone())?;
     reactor_preserves_monotonic_fragment_deadlines(&server, &pool, rss.clone())?;
     buffered_fragments_progress_during_tx_backpressure(&server, &pool, rss.clone())?;
-    sleeping_owner_expires_fragments_after_callback_returns(&server, &pool, rss.clone())?;
+    sleeping_owner_expires_fragments_after_callback_returns(&mut server, &pool, rss.clone())?;
     let server = Arc::new(server);
     let peer_port = Arc::new(peer_port);
     let zero_finished = Arc::new(AtomicBool::new(false));
@@ -796,8 +793,15 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
     tcp_rss::group_shutdown_cancels_tasks_and_reports_escaped_sockets()?;
     tcp_rss::busy_worker_launch_does_not_join_unrelated_work()?;
     tcp_rss::unsupported_startup_and_worker_panic_fail_closed()?;
-    udp_rss::clients_follow_udp_reverse_tuples(false, false)?;
-    udp_rss::clients_follow_udp_reverse_tuples(true, false)?;
-    udp_rss::clients_follow_udp_reverse_tuples(false, true)?;
+    udp_rss::clients_follow_udp_reverse_tuples(true, PollMode::Busy)?;
+    for mode in [
+        PollMode::Busy,
+        PollMode::Interrupt,
+        PollMode::Adaptive {
+            idle_poll_threshold: std::num::NonZeroU32::new(3).unwrap(),
+        },
+    ] {
+        udp_rss::clients_follow_udp_reverse_tuples(false, mode)?;
+    }
     Ok(())
 }

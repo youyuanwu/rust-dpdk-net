@@ -19,10 +19,13 @@ queue in queue ID order. The caller must own the started port exclusively and
 keep it and EAL alive. Only the queue's worker should arm its registration.
 
 On `ArmResult::Retry`, poll again. On `Armed`, recheck RX and software work
-before waiting for readability on the registration's epoll fd. Call `finish()`
+before waiting for readability on the registration's epoll fd. Bound the wait:
+a PMD can discard a burst and return zero while more packets remain. Call `finish()`
 even when skipping or cancelling the wait, and `close()` before device stop.
 Do not read the PMD's fd directly. The [adaptive polling design](../docs/Design/AdaptivePolling.md)
-describes the driver-specific behavior. Hardware qualification is pending.
+describes the driver-specific behavior, including a [virtio startup failure
+limitation](../docs/Design/AdaptivePolling.md#virtio-startup-failure-limitation)
+that can leak eventfds on DPDK 25.11.3. Hardware qualification is pending.
 For automatic idle waiting, use the [application polling modes](../dpdk-net-util/README.md#rx-polling-modes)
 instead of manually registering queues. `Reactor::run` still busy polls.
 

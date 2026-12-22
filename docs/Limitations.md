@@ -66,8 +66,14 @@ Busy polling is the default and can consume a full core even when idle.
 `DpdkApp` offers experimental [interrupt and adaptive modes](Design/AdaptivePolling.md)
 for virtio, mlx5 and MANA with dedicated RX interrupt descriptors. Unsupported
 configurations fail startup rather than silently falling back. Hardware
-qualification is pending. Self-waking tasks, TX backpressure and shutdown
-draining can still keep a worker busy.
+qualification is pending. Waiting modes schedule a safety poll after 10 ms
+even without traffic, because a driver can return zero packets with more
+queued. Self-waking tasks, TX backpressure and shutdown draining can still
+keep a worker busy.
+
+DPDK 25.11.3 virtio can [leak eventfds on MSI-X setup failure](Design/AdaptivePolling.md#virtio-startup-failure-limitation)
+even after port close. Check vector availability and restart the process
+after correcting the failure rather than retrying in place.
 
 ## Protocol Limitations
 

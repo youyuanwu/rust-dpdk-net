@@ -8,6 +8,8 @@ use std::task::{Context, Poll};
 use tokio::time::Instant;
 
 /// RX scheduling policy for all queues on an application port.
+/// Both waiting modes schedule a safety recheck after 10 ms if no earlier
+/// wake arrives. This is a timer deadline, not a latency guarantee.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PollMode {
     /// Continuously poll and yield to local tasks.

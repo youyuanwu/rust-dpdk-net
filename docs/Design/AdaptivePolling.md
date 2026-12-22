@@ -39,6 +39,9 @@ The policy applies to every queue on the port. The threshold counts turns,
 not packets or microseconds; the existing ingress batch limit still bounds work
 before yielding. All modes drain sustained traffic by polling. The two waiting
 modes share one implementation (`Interrupt` is a threshold of one).
+Both schedule a safety recheck after 10 ms of waiting, even on a quiet port
+with no protocol timers. This trades periodic idle wakeups for progress when
+an RX burst returns zero despite queued packets.
 Existing `Reactor::run` and `run_with_batch_size` callers remain busy polling.
 Power-aware spin instructions, CPU frequency scaling and NIC interrupt
 moderation are separate tuning options, not part of this change.
@@ -83,11 +86,13 @@ to amortize driver polls; batching must not starve application tasks.
 1. Use [EthDevBuilder::rx_interrupts](../../dpdk-net/src/api/rte/eth.rs)
    for waiting modes. It sets `intr_conf.rxq = 1` before `rte_eth_dev_configure()`
    without changing the public `EthConf` fields, RSS flags or descriptor counts.
-   For virtio with RSS, first configure the same queues and RSS settings with
-   RX interrupts off, then enable them before queue setup. DPDK 25.11.3
-   [reinitializes virtio when RSS changes](https://github.com/DPDK/dpdk/blob/v25.11.3/drivers/net/virtio/virtio_ethdev.c#L2268),
-   which otherwise allocates MSI-X eventfds twice. Roll back only after the
-   first configuration succeeds; `-EBUSY` must leave the running port alone.
+   For virtio, first configure the same queues and features with RX interrupts
+   off, then enable them before queue setup. DPDK 25.11.3
+   [reinitializes virtio when requested features change](https://github.com/DPDK/dpdk/blob/v25.11.3/drivers/net/virtio/virtio_ethdev.c#L2268).
+   RSS and checksum offloads can each trigger this second initialization,
+   overwriting the first set of MSI-X eventfds if interrupts are already
+   requested. Roll back only after the first configuration succeeds; a
+   rejected first configure must leave an already-running port alone.
 2. After port start and **before launching workers**, the main lcore selects
    the driver policy from the ethdev name (including `mlx5_pci` and
    `mlx5_auxiliary`) and collects `rte_eth_dev_rx_intr_ctl_q_get_fd()`
@@ -116,6 +121,21 @@ On failure, wake and join launched workers, unwind registrations including
 those never transferred, and report the port, queue, operation and cause.
 Reject unknown interrupt semantics, insufficient vectors and `-ENOTSUP`
 explicitly; never silently fall back to `Busy`.
+
+### Virtio startup failure limitation
+
+Staging avoids duplicate allocation on successful setup. It does **not**
+fix a separate upstream failure path in DPDK 25.11.3. The virtio PMD
+[allocates RX eventfds before enabling MSI-X and binding queue vectors](https://github.com/DPDK/dpdk/blob/v25.11.3/drivers/net/virtio/virtio_ethdev.c#L1468).
+If either operation fails, [ethdev restores the previous configuration](https://github.com/DPDK/dpdk/blob/v25.11.3/lib/ethdev/rte_ethdev.c#L1646).
+With both interrupt flags restored to off, [virtio close skips eventfd cleanup](https://github.com/DPDK/dpdk/blob/v25.11.3/drivers/net/virtio/virtio_ethdev.c#L377).
+Stopping and closing the port cannot reliably recover those descriptors.
+
+With the installed 25.11.3 PMD and a simulated one-queue transport, three
+failed enable attempts or three failed queue-vector bindings each left three
+eventfds open after close. Verify MSI-X provisioning before startup. Treat a
+vector setup failure as terminal for that process; correct the configuration
+and restart rather than retrying in place. Do not close PMD-owned fds directly.
 
 ### Interrupt handling depends on the driver
 
@@ -173,13 +193,24 @@ reason to poll, not evidence that a packet is still queued.
    `rte_eth_dev_rx_intr_enable()`, then **recheck before sleeping**. Run a
    bounded turn through the normal receive path, preserving any packets it
    dequeues. Recheck software state and deadlines using a fresh timestamp.
-   A packet arriving before arming is found by this turn; a later arrival
-   is covered by the armed interrupt. Never discard a burst as a probe.
+   This catches arrivals before arming unless the PMD consumes a burst without
+   delivering packets. Never discard a burst as a probe.
 4. If still idle, await RX, software work, the earliest deadline or shutdown.
+   Cap the timer at 10 ms from the recheck timestamp on every driver, including
+   when the reactor has no deadline. Earlier protocol or fragment deadlines win.
    On every exit after enable, including work found by the recheck, run the
    driver's finish sequence, reset the idle count and recheck actual work.
    The worker-local [IdleWait](../../dpdk-net-util/src/app/worker/rx_interrupt.rs) owns
    the idle counter, RX registration, armed state and timer across turns.
+
+A zero-length burst is not proof of an empty queue. With DPDK 25.11.3
+[virtio split rings](https://github.com/DPDK/dpdk/blob/v25.11.3/drivers/net/virtio/virtio_rxtx.c#L1010),
+64 undersized frames followed by a valid packet before arming produced zero
+delivered packets on recheck. The next burst delivered the valid packet,
+but no new interrupt was required for that already-queued packet. Queue count
+reported zero and descriptor status returned `-ENOTSUP`. The safety timer
+ensures another turn without relying on those queries. Scheduling delays and
+multiple discarded bursts can still increase delivery latency.
 
 ## Wake sources beyond the NIC
 
@@ -235,8 +266,9 @@ teardown. Apply the same ordering to cancellation and partial startup.
 1. **Test seams:** pass a single monotonic clock to the turn, deadline
    calculation and timer wait. Pausing Tokio time alone does not advance
    `std::time::Instant::now()`. Inject an interrupt source through `NetworkSetup`
-   before descriptor validation. [Ring fixtures](MultiQueueTesting.md) lack
-   hardware RX interrupts; substitute a fake source, not a production bypass.
+   before descriptor validation. [Ring fixtures](MultiQueueTesting.md) use
+   per-queue one-shot eventfds signaled by successful RX enqueues. This tests
+   the worker's arm/recheck/wait sequence, not PMD vector registration.
    Model both maskable VFIO events and external completion channels.
 2. **Transition tests:** inject work before enable, between enable and recheck,
    and between recheck and wait. Exercise timer wake -> disable returns
@@ -252,7 +284,8 @@ teardown. Apply the same ordering to cancellation and partial startup.
 4. **Driver qualification:** first exercise nested epoll and VFIO eventfd
    handling in the [local QEMU virtio environment](../../tests/infra-local/README.md)
    with multiple MSI-X vectors. Compare open eventfd counts before setup and
-   after teardown with RSS and interrupts enabled together. Separately test
+   after teardown with interrupts alone, with RSS and with non-RSS checksum
+   offloads. Test failed MSI-X setup in a disposable process. Separately test
    mlx5 and Azure MANA, including
    the late-completion sequence above. For each PMD record the device, vector
    configuration and queue count. Test single and multiple queues, repeated

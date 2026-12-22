@@ -8,7 +8,7 @@ publish = false
 ctrlc.workspace = true
 smoltcp.workspace = true
 arrayvec.workspace = true
-nix = { workspace = true, features = ["net"] }
+nix = { workspace = true, features = ["event", "net"] }
 dpdk-net.workspace = true
 dpdk-net-sys.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "net", "signal", "time", "io-util"] }

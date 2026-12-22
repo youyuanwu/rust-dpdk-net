@@ -739,6 +739,9 @@ impl EthDevBuilder {
 
     /// Request RX interrupt vectors at device configuration time.
     /// This does not arm interrupts or change the reactor's polling policy.
+    ///
+    /// DPDK 25.11.3 virtio can leak eventfds if MSI-X enable or queue-vector
+    /// binding fails. Avoid retrying such failures in the same process.
     pub fn rx_interrupts(mut self) -> Self {
         self.rx_interrupts = true;
         self
@@ -756,9 +759,10 @@ impl EthDevBuilder {
     /// 7. Start the device
     pub fn build(self, mempool: &MemPool) -> Result<EthDev> {
         let dev = EthDev::new(self.port_id);
-        // DPDK 25.11 virtio initializes MSI-X twice if it negotiates RSS with
-        // RX interrupts enabled, overwriting the first set of eventfds.
-        let stage_rss = if self.rx_interrupts && self.eth_conf.rx_mode.mq_mode == RxMqMode::Rss {
+        // Negotiate all virtio features (including checksum offloads) before
+        // requesting vectors. Otherwise DPDK 25.11 can initialize MSI-X twice
+        // and overwrite the first set of eventfds.
+        let stage_interrupts = if self.rx_interrupts {
             let driver = dev.info()?.driver_name;
             !driver.is_null() && unsafe { CStr::from_ptr(driver) } == c"net_virtio"
         } else {
@@ -773,9 +777,9 @@ impl EthDevBuilder {
             )
         };
         // A rejected first configure (notably EBUSY) gives us no port to roll back.
-        configure(self.rx_interrupts && !stage_rss)?;
+        configure(self.rx_interrupts && !stage_interrupts)?;
         let result = (|| {
-            if stage_rss {
+            if stage_interrupts {
                 configure(true)?;
             }
 
