@@ -3,7 +3,7 @@
 use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
 use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
 use dpdk_net::device::{ArpFanout, DpdkDevice};
-use dpdk_net::runtime::Reactor;
+use dpdk_net::runtime::{Reactor, TcpPortRegistry, UdpPortRegistry};
 use dpdk_net::socket::{ConnectError, ListenError, TcpListener, TcpStream, UdpSocket};
 use dpdk_net_test::eal::init_eal;
 use dpdk_net_test::ring::{Packet, RingPort};
@@ -161,21 +161,7 @@ async fn multiqueue_active_opens_are_rejected(pool: &Arc<MemPool>) -> dpdk_net::
     Ok(())
 }
 
-#[test]
-fn tcp_ports_and_bridge_cancellation() -> dpdk_net::Result<()> {
-    let _watchdog = Watchdog::new(Duration::from_secs(20))?;
-    let name = format!("ports_{}", std::process::id());
-    let _eal = init_eal(&name, 1)?;
-    let pool = Arc::new(MemPool::create(
-        name.as_str(),
-        &MemPoolConfig::new()
-            .num_mbufs(511)
-            .cache_size(0)
-            .data_room_size(2176),
-    )?);
-    let available = pool.avail_count();
-    let mut port = RingPort::new(&name, 1, 128, &pool, Some(&pool))?;
-    port.start(&pool)?;
+fn local_stack(port: &RingPort, pool: &Arc<MemPool>) -> (DpdkDevice, Interface) {
     let mut device = DpdkDevice::new(
         RxQueue::new(port.dev.port_id(), 0),
         TxQueue::new(port.dev.port_id(), 0),
@@ -191,6 +177,49 @@ fn tcp_ports_and_bridge_cancellation() -> dpdk_net::Result<()> {
     iface.update_ip_addrs(|addresses| {
         addresses.push(IpCidr::new(LOCAL_IP.into(), 24)).unwrap();
     });
+    (device, iface)
+}
+
+fn either_registry_stops_reactor(port: &RingPort, pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    for close_tcp in [true, false] {
+        let (device, iface) = local_stack(port, pool);
+        let tcp = TcpPortRegistry::new(port.dev.port_id(), LOCAL_IP, 1)?;
+        let udp = UdpPortRegistry::new(port.dev.port_id(), LOCAL_IP, 1)?;
+        let reactor =
+            Reactor::new_with_tcp_ports(device, iface, tcp.clone())?.with_udp_ports(udp.clone())?;
+        let handle = reactor.handle();
+        let mut run = std::pin::pin!(reactor.run(Rc::new(Cell::new(false))));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(!handle.group_closed());
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        if close_tcp {
+            tcp.close();
+        } else {
+            udp.close();
+        }
+        assert!(handle.group_closed());
+        assert!(run.as_mut().poll(&mut cx).is_ready());
+    }
+    Ok(())
+}
+
+#[test]
+fn tcp_ports_and_bridge_cancellation() -> dpdk_net::Result<()> {
+    let _watchdog = Watchdog::new(Duration::from_secs(20))?;
+    let name = format!("ports_{}", std::process::id());
+    let _eal = init_eal(&name, 1)?;
+    let pool = Arc::new(MemPool::create(
+        name.as_str(),
+        &MemPoolConfig::new()
+            .num_mbufs(511)
+            .cache_size(0)
+            .data_room_size(2176),
+    )?);
+    let available = pool.avail_count();
+    let mut port = RingPort::new(&name, 1, 128, &pool, Some(&pool))?;
+    port.start(&pool)?;
+    either_registry_stops_reactor(&port, &pool)?;
+    let (device, iface) = local_stack(&port, &pool);
     port.rx[0]
         .enqueue(Packet::new(
             &pool,

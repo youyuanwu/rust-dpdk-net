@@ -1,4 +1,4 @@
-//! Worker-local RX readiness, interrupt control and deadline tracking.
+//! Worker-local RX interrupt control, readiness and deadline tracking.
 
 use super::PollMode;
 use dpdk_net::api::rte::eth::EthDev;
@@ -19,7 +19,10 @@ impl PollMode {
     /// # Safety
     /// The caller must uphold `RxInterrupt::register_port`'s exclusive port
     /// ownership and lifetime requirements until all registrations are dropped.
-    pub(super) unsafe fn register(self, dev: &EthDev) -> dpdk_net::Result<Option<Vec<Interrupt>>> {
+    pub(in crate::app) unsafe fn register(
+        self,
+        dev: &EthDev,
+    ) -> dpdk_net::Result<Option<Vec<Interrupt>>> {
         let threshold = match self {
             Self::Busy => return Ok(None),
             Self::Interrupt => NonZeroU32::MIN,
@@ -42,7 +45,7 @@ impl PollMode {
 
 /// Queue registration in transit. Bind it to Tokio only after the owning
 /// lcore has entered its current-thread runtime.
-pub(super) struct Interrupt {
+pub(in crate::app) struct Interrupt {
     threshold: NonZeroU32,
     source: Source,
 }
@@ -197,7 +200,7 @@ impl IdleWait {
 
 impl Interrupt {
     #[cfg(test)]
-    pub(super) fn ring(
+    pub(in crate::app) fn ring(
         threshold: NonZeroU32,
     ) -> std::io::Result<(Self, std::os::unix::net::UnixDatagram)> {
         let (socket, sender) = std::os::unix::net::UnixDatagram::pair()?;

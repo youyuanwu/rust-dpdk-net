@@ -112,9 +112,10 @@ Shared utilities: `DpdkApp` (lcore-based application runner), `WorkerContext`, H
 | File | Purpose |
 |------|---------|---|
 | [app.rs](../dpdk-net-util/src/app.rs) | `DpdkApp` - Builder and application entry point |
-| [setup.rs](../dpdk-net-util/src/app/setup.rs) | Device setup, RSS and queue resources |
-| [group.rs](../dpdk-net-util/src/app/group.rs) | Lcore launch, lifecycle barriers and failure handling |
-| [worker.rs](../dpdk-net-util/src/app/worker.rs) | Per-lcore runtime driving the [application scope](../dpdk-net-util/src/app/scope.rs) and [polling driver](../dpdk-net-util/src/app/polling.rs) |
+| [runner.rs](../dpdk-net-util/src/app/runner.rs) | `AppRunner` - Own the [device and pool](../dpdk-net-util/src/app/device.rs), launch and join lcores |
+| [network.rs](../dpdk-net-util/src/app/network.rs) | Shared network configuration, port registries and per-queue endpoints |
+| [coordination.rs](../dpdk-net-util/src/app/coordination.rs) | Worker barriers, cancellation and failure reporting |
+| [worker.rs](../dpdk-net-util/src/app/worker.rs) | Per-lcore Tokio runtime, local tasks, socket cleanup and [polling driver](../dpdk-net-util/src/app/worker/polling.rs) |
 | [context.rs](../dpdk-net-util/src/context.rs) | `WorkerContext` - Per-lcore context (reactor, queue_id, etc.) |
 | [client.rs](../dpdk-net-util/src/client.rs) | `DpdkHttpClient` - High-level HTTP client |
 | [connection.rs](../dpdk-net-util/src/connection.rs) | `Connection` - Persistent HTTP/1.1 or HTTP/2 connection |
@@ -173,36 +174,19 @@ pub struct DpdkDevice {
 
 ### Reactor
 
-The async polling loop that drives network I/O. Runtime-agnostic — works with any async executor (tokio, async-std, smol, etc.).
+The reactor is runtime-agnostic. Standalone reactors and `DpdkApp` workers share
+one bounded turn: process up to the ingress batch limit, always run egress,
+flush TX, then reclaim abandoned sockets whose TCP tuples have been released.
+`ReactorHandle::group_closed()` reports closure of either protocol's port registry.
+The standalone loop yields after each turn:
 
 ```rust
 impl Reactor<DpdkDevice> {
     pub async fn run_with_batch_size(self, batch_size: usize, cancel: Rc<Cell<bool>>) {
-        while !cancel.get() {
-            let timestamp = Instant::from(std::time::Instant::now());
-            let mut packets_processed = 0;
-
-            // Process ingress in batches
-            loop {
-                match inner.poll_ingress_single(timestamp) {
-                    PollIngressSingleResult::None => break,
-                    _ => {
-                        packets_processed += 1;
-                        if packets_processed >= batch_size {
-                            // Hit batch limit - break to run egress
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Transmit queued packets (ACKs, responses)
-            inner.poll_egress(timestamp);
-
-            // Cleanup orphaned sockets
-            inner.cleanup_orphaned();
-
-            // Yield to let other async tasks run
+        let handle = self.handle();
+        while !cancel.get() && !handle.group_closed() {
+            let now = Instant::from(std::time::Instant::now());
+            self.inner.borrow_mut().poll_turn(now, batch_size);
             yield_now().await;
         }
     }

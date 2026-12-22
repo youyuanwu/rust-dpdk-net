@@ -5,6 +5,8 @@
 
 use crate::device::DpdkDevice;
 
+use super::ports::PortRegistry;
+use super::rss::RssPolicy;
 use super::sockets::SocketOwnership;
 use super::{
     ReactorHandle, TcpPortRegistry, TcpRssPolicy, TcpWorkerLease, UdpPortRegistry, UdpRssPolicy,
@@ -15,8 +17,7 @@ use smoltcp::iface::{Interface, PollIngressSingleResult, PollResult, SocketSet};
 use smoltcp::phy::Device;
 use smoltcp::time::Instant;
 use std::cell::{Cell, RefCell};
-use std::future::Future;
-use std::pin::Pin;
+use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
@@ -25,24 +26,17 @@ use std::task::{Context, Poll};
 /// Returns `Pending` once (re-registering the waker) then `Ready(())`,
 /// giving other tasks a chance to run. This is runtime-agnostic and
 /// works with any async executor (tokio, async-std, smol, etc.).
-fn yield_now() -> impl Future<Output = ()> {
-    struct YieldNow(bool);
-
-    impl Future for YieldNow {
-        type Output = ();
-
-        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            if self.0 {
-                Poll::Ready(())
-            } else {
-                self.0 = true;
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            return Poll::Ready(());
         }
-    }
-
-    YieldNow(false)
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await
 }
 
 /// Default number of packets to process before yielding to other tasks.
@@ -72,28 +66,52 @@ pub struct ReactorInner<D: Device> {
 }
 
 impl<D: Device> ReactorInner<D> {
-    /// Process one incoming packet (bounded work).
-    ///
-    /// Returns whether a packet was processed and whether socket state changed.
-    fn poll_ingress_single(&mut self, timestamp: Instant) -> PollIngressSingleResult {
-        let ReactorInner {
-            device,
-            iface,
-            sockets,
-            ..
-        } = self;
-        iface.poll_ingress_single(timestamp, device, sockets)
+    fn poll_smoltcp(&mut self, now: Instant, batch_size: usize) -> bool {
+        let mut received = false;
+        for _ in 0..batch_size.max(1) {
+            if matches!(
+                self.iface
+                    .poll_ingress_single(now, &mut self.device, &mut self.sockets),
+                PollIngressSingleResult::None
+            ) {
+                break;
+            }
+            received = true;
+        }
+        // Never let a full ingress batch starve ACKs or queued sends.
+        let sent = self
+            .iface
+            .poll_egress(now, &mut self.device, &mut self.sockets);
+        received || matches!(sent, PollResult::SocketStateChanged)
+    }
+}
+
+impl ReactorInner<DpdkDevice> {
+    fn poll_turn(&mut self, now: Instant, batch_size: usize) -> bool {
+        let progress = self.poll_smoltcp(now, batch_size);
+        self.device.flush_tx();
+        self.cleanup_orphaned();
+        // Consume the fragment progress flag even when smoltcp made progress.
+        self.device.needs_poll() || progress
     }
 
-    /// Transmit queued packets (bounded work).
-    fn poll_egress(&mut self, timestamp: Instant) -> PollResult {
-        let ReactorInner {
-            device,
-            iface,
-            sockets,
-            ..
-        } = self;
-        iface.poll_egress(timestamp, device, sockets)
+    fn validate_rss<const FLOW: u64, const PROTOCOL: u8>(
+        &self,
+        policy: &RssPolicy<FLOW>,
+        ports: &PortRegistry<PROTOCOL>,
+        configured: bool,
+    ) -> crate::api::Result<()> {
+        if configured
+            || self.sockets.iter().next().is_some()
+            || ports.domain() != Some(policy.domain())
+            || self.iface.ip_addrs().len() != 1
+        {
+            return Err(crate::api::Errno::EINVAL);
+        }
+        policy.check_unchanged().map_err(|error| match error {
+            crate::socket::ConnectError::Device(cause) => cause,
+            _ => crate::api::Errno::EOPNOTSUPP,
+        })
     }
 }
 
@@ -163,17 +181,7 @@ impl Reactor<DpdkDevice> {
     /// Configure verified reverse-flow RSS once, before creating TCP sockets.
     pub fn with_tcp_rss(self, policy: TcpRssPolicy) -> crate::api::Result<Self> {
         let mut inner = self.inner.borrow_mut();
-        if inner.tcp_rss.is_some()
-            || inner.sockets.iter().next().is_some()
-            || inner.tcp_ports.domain() != Some(policy.domain())
-            || inner.iface.ip_addrs().len() != 1
-        {
-            return Err(crate::api::Errno::EINVAL);
-        }
-        policy.check_unchanged().map_err(|error| match error {
-            crate::socket::ConnectError::Device(cause) => cause,
-            _ => crate::api::Errno::EOPNOTSUPP,
-        })?;
+        inner.validate_rss(&policy, &inner.tcp_ports, inner.tcp_rss.is_some())?;
         inner.tcp_rss = Some(policy);
         drop(inner);
         Ok(self)
@@ -204,17 +212,7 @@ impl Reactor<DpdkDevice> {
     /// Configure verified IPv4 UDP reply placement independently of TCP RSS.
     pub fn with_udp_rss(self, policy: UdpRssPolicy) -> crate::api::Result<Self> {
         let mut inner = self.inner.borrow_mut();
-        if inner.udp_rss.is_some()
-            || inner.sockets.iter().next().is_some()
-            || inner.udp_ports.domain() != Some(policy.domain())
-            || inner.iface.ip_addrs().len() != 1
-        {
-            return Err(crate::api::Errno::EINVAL);
-        }
-        policy.check_unchanged().map_err(|error| match error {
-            crate::socket::ConnectError::Device(cause) => cause,
-            _ => crate::api::Errno::EOPNOTSUPP,
-        })?;
+        inner.validate_rss(&policy, &inner.udp_ports, inner.udp_rss.is_some())?;
         inner.udp_rss = Some(policy);
         drop(inner);
         Ok(self)
@@ -245,31 +243,13 @@ impl Reactor<DpdkDevice> {
         inner.device.poll_inboxes(cx)
     }
 
-    fn turn(&self, now: Instant, batch_size: usize) -> bool {
-        let mut inner = self.inner.borrow_mut();
-        let mut received = false;
-        for _ in 0..batch_size.max(1) {
-            if matches!(
-                inner.poll_ingress_single(now),
-                PollIngressSingleResult::None
-            ) {
-                break;
-            }
-            received = true;
-        }
-        // Never let a full ingress batch starve ACKs or queued sends.
-        let sent = matches!(inner.poll_egress(now), PollResult::SocketStateChanged);
-        inner.device.flush_tx();
-        inner.cleanup_orphaned();
-        received || sent
-    }
-
     /// Drive a bounded turn. True means progress or buffered work: poll again
     /// before sleeping. After arming RX, repeat the turn and check both
     /// [`Self::poll_software_ready`] and [`Self::poll_delay`] before parking.
     pub fn poll_turn(&mut self, now: Instant) -> bool {
-        let progress = self.turn(now, DEFAULT_INGRESS_BATCH_SIZE);
-        self.inner.borrow_mut().device.needs_poll() || progress
+        self.inner
+            .borrow_mut()
+            .poll_turn(now, DEFAULT_INGRESS_BATCH_SIZE)
     }
 
     /// Time until the earliest protocol or device deadline. Use the same
@@ -355,13 +335,10 @@ impl Reactor<DpdkDevice> {
     /// # }
     /// ```
     pub async fn run_with_batch_size(self, batch_size: usize, cancel: Rc<Cell<bool>>) {
-        while !cancel.get() {
-            if self.inner.borrow().tcp_ports.is_closed()
-                || self.inner.borrow().udp_ports.is_closed()
-            {
-                break;
-            }
-            self.turn(Instant::from(std::time::Instant::now()), batch_size);
+        let handle = self.handle();
+        while !cancel.get() && !handle.group_closed() {
+            let now = Instant::from(std::time::Instant::now());
+            self.inner.borrow_mut().poll_turn(now, batch_size);
 
             // Yield to let other async tasks run (accept handlers, recv futures, etc.)
             // Without this, spawned tasks would starve during idle periods

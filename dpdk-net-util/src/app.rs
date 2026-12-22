@@ -1,18 +1,17 @@
 //! DpdkApp builder and runner.
 
 use crate::context::WorkerContext;
-use group::WorkerGroup;
+use runner::AppRunner;
 use smoltcp::wire::Ipv4Address;
 use std::future::Future;
 
-mod group;
-mod interrupt;
-mod polling;
-mod scope;
-mod setup;
+mod coordination;
+mod device;
+mod network;
+mod runner;
 mod worker;
 
-pub use polling::PollMode;
+pub use worker::PollMode;
 
 /// Builder for configuring and running a DPDK application.
 ///
@@ -143,7 +142,9 @@ impl DpdkApp {
         F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + 'static,
     {
-        self.with_device(|prepared| WorkerGroup::run(prepared, server));
+        AppRunner::new(self)
+            .and_then(|runner| runner.run(server))
+            .expect("DPDK application failed");
     }
 }
 

@@ -1,10 +1,7 @@
-//! Lcore launch, group barriers and failure propagation.
+//! One-shot rendezvous and terminal cancellation shared by all workers.
 
-use super::setup::{Network, PreparedWorkers};
-use crate::WorkerContext;
-use std::future::Future;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
@@ -22,10 +19,9 @@ async fn wait_for_workers(
     }
 }
 
-/// Coordinates one port's lcores. Cancellation releases waiters even if a
-/// worker never launched; diagnostics are collected until all launched lcores join.
-pub(super) struct WorkerGroup {
-    pub(super) network: Network,
+/// Each application has a fixed set of participants. Cancellation releases
+/// waiters even if a participant never started.
+pub(super) struct Coordination {
     ready: Barrier,
     applications_done: Barrier,
     workers_drained: Barrier,
@@ -37,10 +33,9 @@ pub(super) struct WorkerGroup {
     failure: Mutex<Option<String>>,
 }
 
-impl WorkerGroup {
-    pub(super) fn new(network: Network, workers: usize) -> Self {
+impl Coordination {
+    pub(super) fn new(workers: usize) -> Self {
         Self {
-            network,
             ready: Barrier::new(workers),
             applications_done: Barrier::new(workers),
             workers_drained: Barrier::new(workers),
@@ -51,38 +46,9 @@ impl WorkerGroup {
         }
     }
 
-    pub(super) fn run<F, Fut>(prepared: PreparedWorkers, server: F) -> dpdk_net::Result<()>
-    where
-        F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + 'static,
-    {
-        let (network, mut workers) = prepared.prepare()?;
-        let main = workers
-            .iter()
-            .position(|worker| worker.lcore.is_main())
-            .ok_or("Main lcore is missing from the worker group")?;
-        let group = Arc::new(Self::new(network, workers.len()));
-        let main = workers.remove(main);
-        let server = Arc::new(server);
-        let mut launched = Vec::with_capacity(workers.len());
-        for worker in workers {
-            let lcore = worker.lcore;
-            let worker_group = group.clone();
-            let server = server.clone();
-            if let Err(cause) = lcore.launch(move || worker.run(&worker_group, &*server)) {
-                group.fail(cause.to_string());
-                break;
-            }
-            launched.push(lcore);
-        }
-        if !group.is_cancelled() {
-            main.run(&group, &*server);
-        }
-        // Never wait on an unrelated lcore whose launch returned EBUSY.
-        for lcore in launched {
-            lcore.wait();
-        }
-        let failure = group
+    /// Collect diagnostics only after every started worker has returned.
+    pub(super) fn result(&self) -> dpdk_net::Result<()> {
+        let failure = self
             .failure
             .lock()
             .expect("Worker failure lock poisoned")
@@ -118,7 +84,6 @@ impl WorkerGroup {
     pub(super) fn cancel(&self) {
         self.cancelling.store(true, Ordering::Release);
         self.cancellation.cancel();
-        self.network.close_admission();
     }
 
     pub(super) fn is_cancelled(&self) -> bool {
@@ -148,6 +113,7 @@ impl WorkerGroup {
 mod tests {
     use super::*;
     use std::pin::pin;
+    use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};
 
     #[test]
@@ -159,17 +125,17 @@ mod tests {
             }
         }
 
-        let ready = Barrier::new(2);
-        let cancellation = CancellationToken::new();
+        let workers = Coordination::new(2);
         let signaled = Arc::new(Flag(AtomicBool::new(false)));
         let waker = Waker::from(signaled.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut first = pin!(wait_for_workers(&ready, &cancellation));
+        let mut first = pin!(workers.ready());
         assert!(first.as_mut().poll(&mut cx).is_pending());
-        cancellation.cancel();
+        workers.fail("Launch failed".into());
         assert!(signaled.0.load(Ordering::Acquire));
         assert!(matches!(first.poll(&mut cx), Poll::Ready(Err(_))));
-        let late = pin!(wait_for_workers(&ready, &cancellation));
+        let late = pin!(workers.ready());
         assert!(matches!(late.poll(&mut cx), Poll::Ready(Err(_))));
+        assert_eq!(workers.result().unwrap_err().to_string(), "Launch failed");
     }
 }

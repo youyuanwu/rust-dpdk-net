@@ -4,6 +4,7 @@ use super::{ReactorInner, TcpPortLease, UdpPortLease};
 use crate::device::DpdkDevice;
 use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::phy::Device;
+use smoltcp::socket::tcp;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -57,7 +58,12 @@ impl<D: Device> ReactorInner<D> {
         self.ownership.tcp_leases.remove(&handle);
     }
 
-    fn close_tcp_socket(socket: &mut smoltcp::socket::tcp::Socket<'_>, abort: bool) {
+    fn can_reclaim(socket: &tcp::Socket<'_>) -> bool {
+        // Closed can still have an RST pending; TIME_WAIT still owns its tuple.
+        socket.state() == tcp::State::Closed && socket.local_endpoint().is_none()
+    }
+
+    fn close_tcp_socket(socket: &mut tcp::Socket<'_>, abort: bool) {
         use smoltcp::socket::tcp::State;
 
         if abort
@@ -78,8 +84,6 @@ impl<D: Device> ReactorInner<D> {
     /// Keep graceful close and TIME_WAIT running after the stream is dropped.
     /// Other live streams are aborted, then retained until smoltcp releases their tuple.
     pub(crate) fn retire_tcp_socket(&mut self, handle: SocketHandle) {
-        use smoltcp::socket::tcp::{Socket, State};
-
         if self.ownership.orphaned_closing.contains(&handle) {
             return;
         }
@@ -87,13 +91,9 @@ impl<D: Device> ReactorInner<D> {
             self.remove_tcp_socket(handle);
             return;
         }
-        let socket = self.sockets.get_mut::<Socket>(handle);
-        if socket.state() == State::Closed && socket.local_endpoint().is_none() {
-            self.remove_tcp_socket(handle);
-            return;
-        }
+        let socket = self.sockets.get_mut::<tcp::Socket>(handle);
         Self::close_tcp_socket(socket, false);
-        if socket.state() == State::Closed && socket.local_endpoint().is_none() {
+        if Self::can_reclaim(socket) {
             self.remove_tcp_socket(handle);
             return;
         }
@@ -127,22 +127,16 @@ impl<D: Device> ReactorInner<D> {
 
     /// Reclaim only sockets whose close or reset has released the connection tuple.
     pub(super) fn cleanup_orphaned(&mut self) {
-        use smoltcp::socket::tcp::State;
-
-        let mut retired = Vec::new();
+        let sockets = &mut self.sockets;
+        let leases = &mut self.ownership.tcp_leases;
         self.ownership.orphaned_closing.retain(|&handle| {
-            let socket = self.sockets.get::<smoltcp::socket::tcp::Socket>(handle);
-            // Closed can still have an RST pending; TIME_WAIT still owns its tuple.
-            if socket.state() == State::Closed && socket.local_endpoint().is_none() {
-                retired.push(handle);
-                false
-            } else {
-                true
+            if !Self::can_reclaim(sockets.get::<tcp::Socket>(handle)) {
+                return true;
             }
+            sockets.remove(handle);
+            leases.remove(&handle);
+            false
         });
-        for handle in retired {
-            self.remove_tcp_socket(handle);
-        }
     }
 
     pub(crate) fn add_udp_socket(
@@ -220,6 +214,12 @@ impl ReactorHandle {
         !self.inner.borrow().ownership.orphaned_closing.is_empty()
     }
 
+    /// Whether either protocol's port registry has closed group admission.
+    pub fn group_closed(&self) -> bool {
+        let inner = self.inner.borrow();
+        inner.tcp_ports.is_closed() || inner.udp_ports.is_closed()
+    }
+
     pub fn tcp_group_closed(&self) -> bool {
         self.inner.borrow().tcp_ports.is_closed()
     }
@@ -227,6 +227,7 @@ impl ReactorHandle {
     pub fn udp_group_closed(&self) -> bool {
         self.inner.borrow().udp_ports.is_closed()
     }
+
     /// Get the first IP address assigned to this reactor's network interface.
     ///
     /// Returns `None` if no IP addresses are configured on the interface.

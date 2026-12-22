@@ -1,5 +1,6 @@
-use super::interrupt::Interrupt;
-use super::setup::{FragmentSetup, PreparedWorkers};
+use super::network::{FragmentSetup, NetworkSetup};
+use super::runner::run_workers;
+use super::worker::Interrupt;
 use super::*;
 use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40};
 use dpdk_net::api::rte::lcore::Lcore;
@@ -62,9 +63,9 @@ fn prepare_software_model(
     port: &RingPort,
     pool: Arc<MemPool>,
     rss: Arc<Ipv4TcpRss>,
-) -> dpdk_net::Result<PreparedWorkers> {
+) -> dpdk_net::Result<NetworkSetup> {
     fragment_config().reassembly.validate()?;
-    Ok(PreparedWorkers {
+    Ok(NetworkSetup {
         port_id: port.dev.port_id(),
         pool,
         mac: EthernetAddress(port.dev.mac_addr()?.addr_bytes),
@@ -380,11 +381,11 @@ fn sleeping_owner_expires_fragments_after_callback_returns(
     rss: Arc<Ipv4TcpRss>,
 ) -> dpdk_net::Result<()> {
     let available = pool.avail_count();
-    let mut prepared = prepare_software_model(port, pool.clone(), rss)?;
+    let mut setup = prepare_software_model(port, pool.clone(), rss)?;
     let (zero, _signal_zero) = Interrupt::ring(std::num::NonZeroU32::MIN)?;
     let (one, _signal_one) = Interrupt::ring(std::num::NonZeroU32::MIN)?;
-    prepared.interrupts = Some(vec![zero, one]);
-    let fragments = split_ipv4(&tcp_frame(50009, prepared.mac), 24, 1300);
+    setup.interrupts = Some(vec![zero, one]);
+    let fragments = split_ipv4(&tcp_frame(50009, setup.mac), 24, 1300);
     port.rx[0]
         .enqueue(Packet::new(pool, &fragments[0])?)
         .map_err(|_| "Idle expiry RX ring full")?;
@@ -393,7 +394,7 @@ fn sleeping_owner_expires_fragments_after_callback_returns(
     // Neither queue receives a notification. Queue zero's own deadline must
     // release the retained packet while queue one's callback keeps it alive.
     let pool = pool.clone();
-    WorkerGroup::run(prepared, move |ctx| {
+    run_workers(setup, move |ctx| {
         let pool = pool.clone();
         async move {
             if ctx.queue_id == 1 {
@@ -699,6 +700,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
     )?);
 
     lifecycle::reject_unregistered_caller();
+    lifecycle::unlaunched_runner_closes_device(&pool)?;
     lifecycle::callback_drop_closes_device(&pool)?;
     lifecycle::cancel_before_runtime_drop(&server, &pool, rss.clone())?;
     lifecycle::late_reply_during_drain(&server, &pool, rss.clone())?;
@@ -706,12 +708,12 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
     let wrong = Arc::new(Ipv4TcpRss::new(&RSS_KEY_40, vec![0; 128], 1)?);
     let invalid = prepare_software_model(&server, pool.clone(), wrong)?;
     assert!(
-        WorkerGroup::run(invalid, |_| async {
+        run_workers(invalid, |_| async {
             panic!("Invalid steering launched an application worker");
         })
         .is_err()
     );
-    let prepared = prepare_software_model(&server, pool.clone(), rss.clone())?;
+    let setup = prepare_software_model(&server, pool.clone(), rss.clone())?;
     let mut invalid_pool = prepare_software_model(&server, pool.clone(), rss.clone())?;
     invalid_pool
         .fragments
@@ -721,7 +723,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
         .reassembly
         .reserve_mbufs = u32::MAX;
     assert!(
-        WorkerGroup::run(invalid_pool, |_| async {
+        run_workers(invalid_pool, |_| async {
             panic!("Invalid pool limits launched an application worker");
         })
         .is_err()
@@ -760,7 +762,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
         })
     };
     let reports = served.clone();
-    WorkerGroup::run(prepared, move |ctx| {
+    run_workers(setup, move |ctx| {
         let ready = ready.clone();
         let zero_finished = zero_finished.clone();
         let finished = finished.clone();

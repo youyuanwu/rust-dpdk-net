@@ -1,6 +1,6 @@
-//! The idle policy is independent of worker lifetime and application scheduling.
+//! Decide whether a worker should poll again or wait for network readiness.
 
-use super::interrupt::{IdleWait, Interrupt};
+use super::rx_interrupt::{IdleWait, Interrupt};
 use dpdk_net::device::DpdkDevice;
 use dpdk_net::runtime::Reactor;
 use std::num::NonZeroU32;

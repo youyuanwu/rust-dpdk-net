@@ -118,15 +118,7 @@ impl TestNetwork {
     fn tick(&mut self, millis: i64) {
         self.millis += millis;
         let now = Instant::from_millis(self.millis);
-        for _ in 0..DEFAULT_INGRESS_BATCH_SIZE {
-            if matches!(
-                self.inner.poll_ingress_single(now),
-                PollIngressSingleResult::None
-            ) {
-                break;
-            }
-        }
-        self.inner.poll_egress(now);
+        self.inner.poll_smoltcp(now, DEFAULT_INGRESS_BATCH_SIZE);
         self.inner.cleanup_orphaned();
     }
 }
