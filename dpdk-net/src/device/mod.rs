@@ -21,6 +21,7 @@
 
 mod arp;
 mod dpdk_device;
+mod inbox;
 mod ipv4_dispatch;
 mod ipv4_reassembly;
 

@@ -47,6 +47,7 @@ fn prepared(port: &RingPort, pool: Arc<MemPool>) -> dpdk_net::Result<PreparedWor
         ip: SERVER,
         gateway: PEER,
         lcores: Lcore::all().collect(),
+        interrupts: None,
         fragments: None,
         tcp_rss: Some(TcpRssPolicy::for_software_test(
             port.dev.port_id(),

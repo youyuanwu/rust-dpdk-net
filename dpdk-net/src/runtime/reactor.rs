@@ -10,7 +10,7 @@ use super::{
     UdpRssPolicy, UdpWorkerLease,
 };
 
-use smoltcp::iface::{Interface, PollIngressSingleResult, SocketHandle, SocketSet};
+use smoltcp::iface::{Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::Device;
 use smoltcp::time::Instant;
 use std::cell::{Cell, RefCell};
@@ -63,11 +63,11 @@ pub struct ReactorInner<D: Device> {
     pub(crate) tcp_ports: TcpPortRegistry,
     pub(crate) tcp_queue: u16,
     pub(crate) tcp_rss: Option<TcpRssPolicy>,
-    _tcp_worker: Option<TcpWorkerLease>,
+    tcp_worker: Option<TcpWorkerLease>,
     tcp_leases: HashMap<SocketHandle, Rc<TcpPortLease>>,
     pub(crate) udp_ports: UdpPortRegistry,
     pub(crate) udp_rss: Option<UdpRssPolicy>,
-    _udp_worker: Option<UdpWorkerLease>,
+    udp_worker: Option<UdpWorkerLease>,
     pub(crate) udp_leases: HashMap<SocketHandle, Rc<UdpPortLease>>,
     pub(crate) socket_scope_closed: bool,
     stopped: bool,
@@ -195,14 +195,14 @@ impl<D: Device> ReactorInner<D> {
     }
 
     /// Transmit queued packets (bounded work).
-    fn poll_egress(&mut self, timestamp: Instant) {
+    fn poll_egress(&mut self, timestamp: Instant) -> PollResult {
         let ReactorInner {
             device,
             iface,
             sockets,
             ..
         } = self;
-        iface.poll_egress(timestamp, device, sockets);
+        iface.poll_egress(timestamp, device, sockets)
     }
 
     /// Reclaim only sockets whose close or reset has released the connection tuple.
@@ -259,11 +259,11 @@ impl Reactor<DpdkDevice> {
                 tcp_ports,
                 tcp_queue,
                 tcp_rss: None,
-                _tcp_worker: tcp_worker,
+                tcp_worker,
                 tcp_leases: HashMap::new(),
                 udp_ports: UdpPortRegistry::standalone(),
                 udp_rss: None,
-                _udp_worker: None,
+                udp_worker: None,
                 udp_leases: HashMap::new(),
                 socket_scope_closed: false,
                 stopped: false,
@@ -328,7 +328,7 @@ impl Reactor<DpdkDevice> {
         }
         let worker = ports.attach(port, queue)?;
         inner.udp_ports = ports;
-        inner._udp_worker = Some(worker);
+        inner.udp_worker = Some(worker);
         drop(inner);
         Ok(self)
     }
@@ -357,6 +357,68 @@ impl Reactor<DpdkDevice> {
         ReactorHandle {
             inner: self.inner.clone(),
         }
+    }
+
+    /// Check peer inboxes and group closure before parking, without consuming
+    /// frames. Poll again before each sleep, using the current task's context.
+    pub fn poll_software_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let inner = self.inner.borrow();
+        if inner
+            .tcp_worker
+            .as_ref()
+            .is_some_and(|worker| worker.poll_closed(cx).is_ready())
+            || inner
+                .udp_worker
+                .as_ref()
+                .is_some_and(|worker| worker.poll_closed(cx).is_ready())
+        {
+            return Poll::Ready(());
+        }
+        inner.device.poll_inboxes(cx)
+    }
+
+    fn turn(&self, now: Instant, batch_size: usize) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let mut received = false;
+        for _ in 0..batch_size.max(1) {
+            if matches!(
+                inner.poll_ingress_single(now),
+                PollIngressSingleResult::None
+            ) {
+                break;
+            }
+            received = true;
+        }
+        // Never let a full ingress batch starve ACKs or queued sends.
+        let sent = matches!(inner.poll_egress(now), PollResult::SocketStateChanged);
+        inner.device.flush_tx();
+        inner.cleanup_orphaned();
+        received || sent
+    }
+
+    /// Drive a bounded turn. True means progress or buffered work: poll again
+    /// before sleeping. A false result still requires checking `poll_delay`.
+    pub fn poll_turn(&mut self, now: Instant) -> bool {
+        let progress = self.turn(now, DEFAULT_INGRESS_BATCH_SIZE);
+        self.inner.borrow_mut().device.needs_poll() || progress
+    }
+
+    /// Time until the earliest protocol or device deadline. Use the same
+    /// monotonic clock as `poll_turn`. None means there is no timer pending.
+    pub fn poll_delay(&mut self, now: Instant) -> Option<std::time::Duration> {
+        let mut inner = self.inner.borrow_mut();
+        let ReactorInner {
+            iface,
+            sockets,
+            device,
+            ..
+        } = &mut *inner;
+        iface
+            .poll_delay(now, sockets)
+            .map(std::time::Duration::from)
+            .into_iter()
+            .chain(device.expiry_delay(now))
+            .min()
     }
 
     /// Run the reactor forever, polling DPDK continuously with bounded work.
@@ -430,41 +492,7 @@ impl Reactor<DpdkDevice> {
             {
                 break;
             }
-            let timestamp = Instant::from(std::time::Instant::now());
-            let mut packets_processed = 0;
-
-            // Process ingress in batches
-            loop {
-                let result = {
-                    let mut inner = self.inner.borrow_mut();
-                    inner.poll_ingress_single(timestamp)
-                };
-
-                match result {
-                    PollIngressSingleResult::None => break,
-                    _ => {
-                        packets_processed += 1;
-                        if packets_processed >= batch_size {
-                            // Hit batch limit - break to run egress before yielding
-                            // This prevents DoS: we must send ACKs/responses, not just receive
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Process egress (bounded work - just transmits queued packets)
-            {
-                let mut inner = self.inner.borrow_mut();
-                inner.poll_egress(timestamp);
-                inner.device.flush_tx();
-            }
-
-            // Egress may release reset tuples or expire TIME_WAIT; blocked sends remain owned.
-            {
-                let mut inner = self.inner.borrow_mut();
-                inner.cleanup_orphaned();
-            }
+            self.turn(Instant::from(std::time::Instant::now()), batch_size);
 
             // Yield to let other async tasks run (accept handlers, recv futures, etc.)
             // Without this, spawned tasks would starve during idle periods
@@ -643,11 +671,11 @@ mod tests {
                     tcp_ports: ports,
                     tcp_queue: 0,
                     tcp_rss: None,
-                    _tcp_worker: None,
+                    tcp_worker: None,
                     tcp_leases: leases,
                     udp_ports: UdpPortRegistry::standalone(),
                     udp_rss: None,
-                    _udp_worker: None,
+                    udp_worker: None,
                     udp_leases: HashMap::new(),
                     socket_scope_closed: false,
                     stopped: false,

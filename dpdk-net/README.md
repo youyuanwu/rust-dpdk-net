@@ -22,8 +22,9 @@ On `ArmResult::Retry`, poll again. On `Armed`, recheck RX and software work
 before waiting for readability on the registration's epoll fd. Call `finish()`
 even when skipping or cancelling the wait, and `close()` before device stop.
 Do not read the PMD's fd directly. The [adaptive polling design](../docs/Design/AdaptivePolling.md)
-describes the driver-specific behavior. Hardware qualification is pending;
-neither this option nor registration makes the current reactor sleep.
+describes the driver-specific behavior. Hardware qualification is pending.
+For automatic idle waiting, use the [application polling modes](../dpdk-net-util/README.md#rx-polling-modes)
+instead of manually registering queues. `Reactor::run` still busy polls.
 
 ## Examples
 

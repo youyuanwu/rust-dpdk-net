@@ -1,9 +1,9 @@
 # Interrupt-assisted RX and adaptive polling
 
-**Status: In progress.** The low-level [RX interrupt registration and wait
-control](../../dpdk-net/src/api/rte/interrupt.rs) are implemented. The worker
-policy, software wake paths and hardware qualification below are still pending.
-`DpdkApp` continues to busy poll.
+**Status: Experimental.** [RX interrupt registration](../../dpdk-net/src/api/rte/interrupt.rs)
+and the [worker waiting policy](../../dpdk-net-util/src/app/polling.rs) are
+implemented. Busy polling remains the default. Ring tests use synthetic
+notifications; hardware qualification and performance measurements are pending.
 
 The goal is to let Linux `DpdkApp` workers sleep when there is no work,
 without changing how packets move between the NIC, DPDK and smoltcp.
@@ -14,7 +14,7 @@ the owning lcore still calls `rte_eth_rx_burst()` and processes packets in
 batches. There is no kernel TCP/IP data path, extra RX thread or requirement
 for DPDK eventdev.
 
-## Proposed API
+## API
 
 ```rust
 pub enum PollMode {
@@ -43,13 +43,13 @@ Existing `Reactor::run` and `run_with_batch_size` callers remain busy polling.
 Power-aware spin instructions, CPU frequency scaling and NIC interrupt
 moderation are separate tuning options, not part of this change.
 
-## What must change
+## Runtime integration
 
-Today the [reactor](../../dpdk-net/src/runtime/reactor.rs) polls bounded ingress,
+By default the [reactor](../../dpdk-net/src/runtime/reactor.rs) polls bounded ingress,
 runs egress, flushes TX, cleans up orphaned sockets and wakes itself on every
 yield. The [worker](../../dpdk-net-util/src/app.rs) also continuously yields
-while watching for group failure, even when the application is idle. Stopping
-only the reactor's self-wake would leave the worker runnable.
+while watching for group failure. Waiting modes replace both self-waking loops
+with one future at the root of the worker's current-thread runtime.
 
 - **`dpdk-net-sys` and `dpdk-net`:** expose the required ethdev and epoll
   calls through [bindings](../../dpdk-net-sys/build.rs) and safe
@@ -147,7 +147,7 @@ reason to poll, not evidence that a packet is still queued.
        +-- work or idle count below threshold --> yield --------+
        |                                                       |
        v                                                       |
-  Subscribe to software wakes, arm RX, recheck all work         |
+  Arm RX, recheck packets, poll software readiness              |
        |                                                       |
        +-- work found or deadline due ------------------+       |
        |                                                |       |
@@ -163,8 +163,8 @@ reason to poll, not evidence that a packet is still queued.
    `PollIngressSingleResult::None` alone is insufficient:
    [DpdkDevice::receive](../../dpdk-net/src/device/dpdk_device.rs) can consume
    a fragment without delivering a frame, or stop because TX is full.
-3. At the threshold, subscribe to software notifications and service stale
-   events. If any were found, return to polling. Otherwise arm with
+3. At the threshold, service stale events. If any were found, return to
+   polling. Otherwise arm with
    `rte_eth_dev_rx_intr_enable()`, then **recheck before sleeping**. Run a
    bounded turn through the normal receive path, preserving any packets it
    dequeues. Recheck software state and deadlines using a fresh timestamp.
@@ -173,8 +173,8 @@ reason to poll, not evidence that a packet is still queued.
 4. If still idle, await RX, software work, the earliest deadline or shutdown.
    On every exit after enable, including work found by the recheck, run the
    driver's finish sequence, reset the idle count and recheck actual work.
-   Keep registration and arm state outside the cancellable wait future so
-   losing a `select!` branch cannot skip cleanup.
+   The worker-local [IdleWait](../../dpdk-net-util/src/app/polling.rs) owns
+   the idle counter, RX registration, armed state and timer across turns.
 
 ## Wake sources beyond the NIC
 
@@ -182,28 +182,28 @@ reason to poll, not evidence that a packet is still queued.
 | --- | --- |
 | Protocol timers | After egress, use smoltcp `Interface::poll_delay(now, sockets)` on the reactor's monotonic clock. Zero means stay active; a positive delay gives an absolute wake deadline; `None` means no smoltcp deadline. Include retransmissions, delayed ACKs and connection cleanup. |
 | Device maintenance | Take the earlier of the protocol deadline and the next [fragment expiry](../../dpdk-net/src/device/ipv4_reassembly.rs) when reassembly is enabled. Expire incomplete datagrams even if no more packets arrive. |
-| Local sockets | Notify the reactor after changes that can create work or move a timer earlier: connect, send, receive freeing TCP window space, close, abort or drop. A write on an otherwise quiet connection must not wait for peer traffic. |
-| OS-thread bridges | Bridge commands wake the local handler through its channel. The resulting socket operation must also wake the reactor; waking the executor alone is insufficient. |
+| Local sockets | On every wake the worker polls the application `LocalSet` before the network turn. A task that writes, connects, frees window space or closes a socket and then goes pending gets an egress turn before the worker can park. |
+| OS-thread bridges | Bridge commands wake the local handler through its channel. The handler runs inside the same `LocalSet`, so the next network turn sees its socket operations without a separate socket notification. |
 | Other queues | After successfully enqueueing an [ARP reply](../../dpdk-net/src/device/arp.rs) or [completed IPv4 frame](../../dpdk-net/src/device/ipv4_dispatch.rs), notify the destination worker. Its own NIC queue may remain empty. |
-| Worker lifecycle | Wake all affected workers on failure, TCP/UDP group closure, last callback completion, final drain and cancellation. A changed atomic flag or `Rc<Cell<bool>>` alone cannot wake a parked future. |
+| Worker lifecycle | Wake affected workers on failure, TCP/UDP group closure or last callback completion. Once shutdown starts all workers busy poll through the final drain. |
 
-Use a coalescing notification per worker with a retained pending bit or
-generation and a registered waker. Producers publish work **before** signaling.
-Consumers register **before** checking for changes and parking. One wake can
-cover multiple updates; queues, socket state and group counters remain the
-source of truth. Use a separate broadcast mechanism for group transitions so
-one waiter cannot consume another's shutdown notification. Replace the
-worker's yield-based lifecycle checks with these waits in non-busy modes.
-With no deadlines the worker may sleep indefinitely, but only once all these
-wake paths are connected.
+The [bounded SPSC inbox](../../dpdk-net/src/device/inbox.rs) owns notification.
+Producers publish a message before signaling the single consumer. Before
+parking, `Reactor::poll_software_ready` polls the local inboxes and port
+leases. Each inbox registers the current task before checking the ring, so
+an earlier enqueue is visible and a later one wakes the task. Only the normal
+receive path dequeues frames. On sender drop the inbox wakes its consumer,
+which drains queued frames before observing disconnection exactly once.
+Neither the producer nor the reactor needs a
+table of peer wakers or a stable task identity across waits.
 
-Publish TCP and UDP closure from the shared
-[`PortRegistry::close`](../../dpdk-net/src/runtime/ports.rs) itself, not
-just `WorkerSetup::fail`. Dropping a worker lease and aborting or dropping
-the reactor can also close admission. On the first transition, set the
-closed flag under the registry lock, release the lock, then wake all
-subscribers through a runtime-independent notifier. A late subscriber must
-check the flag after registering. Repeated closure is harmless.
+The [worker lifecycle](../../dpdk-net-util/src/app/polling.rs) broadcasts
+startup, draining and failure through a Tokio watch channel. Its retained
+phase also covers late subscribers. TCP and UDP admission can close separately
+when a worker lease or reactor is dropped. On first closure,
+[`PortRegistry::close`](../../dpdk-net/src/runtime/ports.rs) publishes the
+closed flag, releases the registry lock and notifies the attached leases.
+Each lease rechecks the flag after registering for closure.
 
 ## Shutdown and failure
 
@@ -216,9 +216,10 @@ cleanup errors as well as the original failure.
 
 Stop starting new waits. On the owning lcore, finish any active wait and
 service outstanding notifications according to the driver policy. Do not
-wait for a future packet to complete shutdown. Remove the DPDK registration
-with `RTE_INTR_EVENT_DEL`, then drop the Tokio registration and private epoll
-fd. Only after all workers have exited may the main lcore stop and close the
+wait for a future packet to complete shutdown. Detach the private epoll fd
+from Tokio with `AsyncFd::into_inner`, remove the DPDK registration with
+`RTE_INTR_EVENT_DEL`, then close the private epoll fd.
+Only after all workers have exited may the main lcore stop and close the
 port. The PMD owns any remaining hardware arm and its descriptor until device
 teardown. Apply the same ordering to cancellation and partial startup.
 

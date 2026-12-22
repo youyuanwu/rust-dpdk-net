@@ -19,7 +19,7 @@ smoltcp.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
 http.workspace = true
 http-local = { workspace = true, features = ["http2"] }
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "net", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 

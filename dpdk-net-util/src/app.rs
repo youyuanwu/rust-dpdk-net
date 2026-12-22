@@ -26,6 +26,10 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::Builder;
 use tracing::{debug, error, info, warn};
 
+mod polling;
+pub use polling::PollMode;
+use polling::{Interrupt, WorkerLifecycle};
+
 /// Default headroom reserved at the front of each mbuf
 const DEFAULT_MBUF_HEADROOM: usize = 128;
 
@@ -51,6 +55,7 @@ struct PreparedWorkers {
     fragments: Option<FragmentSetup>,
     tcp_rss: Option<TcpRssPolicy>,
     udp_rss: Option<UdpRssPolicy>,
+    interrupts: Option<Vec<Interrupt>>,
 }
 
 struct WorkerSetup {
@@ -65,6 +70,7 @@ struct WorkerSetup {
     udp: Option<UdpSetup>,
     failed: AtomicBool,
     failure: Mutex<Option<String>>,
+    lifecycle: Option<WorkerLifecycle>,
 }
 
 struct TcpSetup {
@@ -99,6 +105,9 @@ impl WorkerSetup {
         if let Some(udp) = &self.udp {
             udp.ports.close();
         }
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.fail();
+        }
     }
 }
 
@@ -129,6 +138,7 @@ pub struct DpdkApp {
     tx_desc: u16,
     tcp_active_open_rss: bool,
     udp_client_rss: bool,
+    poll_mode: PollMode,
 }
 
 impl Default for DpdkApp {
@@ -149,6 +159,7 @@ impl DpdkApp {
             tx_desc: 1024,
             tcp_active_open_rss: false,
             udp_client_rss: false,
+            poll_mode: PollMode::Busy,
         }
     }
 
@@ -180,6 +191,13 @@ impl DpdkApp {
     pub fn descriptors(mut self, rx: u16, tx: u16) -> Self {
         self.rx_desc = rx;
         self.tx_desc = tx;
+        self
+    }
+
+    /// Select how workers wait for RX. Defaults to continuous busy polling.
+    /// Interrupt modes require independent RX interrupt vectors on every queue.
+    pub fn poll_mode(mut self, mode: PollMode) -> Self {
+        self.poll_mode = mode;
         self
     }
 
@@ -311,6 +329,9 @@ impl DpdkApp {
         if rss_active {
             builder = builder.strict_rss();
         }
+        if self.poll_mode != PollMode::Busy {
+            builder = builder.rx_interrupts();
+        }
         let eth_dev = builder
             .build(&mempool)
             .expect("Failed to configure ethernet device");
@@ -335,6 +356,8 @@ impl DpdkApp {
                     ip: ip_addr,
                     gateway,
                     lcores,
+                    // The runner owns this started port until every worker has joined.
+                    interrupts: unsafe { self.poll_mode.register(&eth_dev)? },
                     fragments: None,
                     tcp_rss: if tcp_active {
                         Some(TcpRssPolicy::query(
@@ -385,6 +408,17 @@ impl DpdkApp {
         if num_queues == 0 {
             return Err("No prepared application workers".into());
         }
+        let lifecycle = prepared
+            .interrupts
+            .as_ref()
+            .map(|_| WorkerLifecycle::new(num_queues));
+        let interrupts = match prepared.interrupts {
+            Some(queues) if queues.len() == num_queues => {
+                queues.into_iter().map(Some).collect::<Vec<_>>()
+            }
+            Some(_) => return Err("RX interrupt count does not match application workers".into()),
+            None => (0..num_queues).map(|_| None).collect(),
+        };
         let fragment_endpoints = if let Some(fragments) = prepared.fragments {
             fragments
                 .config
@@ -448,6 +482,7 @@ impl DpdkApp {
             udp,
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),
+            lifecycle,
         });
         let arp_endpoints = if num_queues > 1 {
             info!("Multi-queue mode: distributing ARP replies from queue zero");
@@ -464,15 +499,16 @@ impl DpdkApp {
         let mut main = None;
         let mut launched = Vec::new();
 
-        for (((queue_id, lcore), arp_endpoint), fragment_endpoint) in prepared
+        for ((((queue_id, lcore), arp_endpoint), fragment_endpoint), interrupt) in prepared
             .lcores
             .iter()
             .enumerate()
             .zip(arp_endpoints)
             .zip(fragment_endpoints)
+            .zip(interrupts)
         {
             if lcore.is_main() {
-                main = Some((queue_id as u16, arp_endpoint, fragment_endpoint));
+                main = Some((queue_id as u16, arp_endpoint, fragment_endpoint, interrupt));
                 continue; // Run on main thread after launching workers
             }
 
@@ -485,6 +521,7 @@ impl DpdkApp {
                     queue_id,
                     arp_endpoint,
                     fragment_endpoint,
+                    interrupt,
                     worker_setup,
                     server,
                 )
@@ -499,9 +536,9 @@ impl DpdkApp {
 
         // Run main queue on main lcore
         if !setup.failed.load(Ordering::Acquire) {
-            let (queue, arp, fragments) =
+            let (queue, arp, fragments, interrupt) =
                 main.expect("Main lcore is missing from the worker group");
-            Self::run_worker(queue, arp, fragments, setup.clone(), server);
+            Self::run_worker(queue, arp, fragments, interrupt, setup.clone(), server);
         }
 
         for lcore in launched {
@@ -523,6 +560,7 @@ impl DpdkApp {
         queue: u16,
         arp: Option<ArpFanout>,
         fragments: Option<Ipv4FragmentDispatch>,
+        interrupt: Option<Interrupt>,
         setup: Arc<WorkerSetup>,
         server: Arc<F>,
     ) -> i32
@@ -532,7 +570,7 @@ impl DpdkApp {
     {
         // A Rust panic must never unwind across DPDK's C lcore callback.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::run_local_worker(queue, arp, fragments, setup.clone(), server)
+            Self::run_local_worker(queue, arp, fragments, interrupt, setup.clone(), server)
         }));
         if let Err(payload) = result {
             let message = payload
@@ -611,6 +649,7 @@ impl DpdkApp {
         queue_id: u16,
         arp: Option<ArpFanout>,
         fragments: Option<Ipv4FragmentDispatch>,
+        interrupt: Option<Interrupt>,
         setup: Arc<WorkerSetup>,
         server: Arc<F>,
     ) where
@@ -621,26 +660,30 @@ impl DpdkApp {
         debug!(queue_id, lcore_id = lcore.id(), "Worker starting");
         let reactor = Self::prepare_reactor(queue_id, arp, fragments, &setup);
         let handle = reactor.handle();
-        let cancel = Rc::new(Cell::new(false));
-        let mut polling = Box::pin(reactor.run(cancel.clone()));
         let ctx = WorkerContext {
             lcore,
             queue_id,
             socket_id: lcore.socket_id(),
             reactor: handle.clone(),
         };
-        let rt = Builder::new_current_thread()
-            .build()
-            .expect("Failed to create worker runtime");
+        let mut builder = Builder::new_current_thread();
+        if interrupt.is_some() {
+            builder.enable_io().enable_time();
+        }
+        let rt = builder.build().expect("Failed to create worker runtime");
         rt.block_on(async {
             let work = async {
                 let sockets = WorkerSocketScope(handle.clone());
                 let app = tokio::task::LocalSet::new();
                 app.run_until(async {
                     server(ctx).await;
-                    setup.remaining_applications.fetch_sub(1, Ordering::AcqRel);
-                    while setup.remaining_applications.load(Ordering::Acquire) != 0 {
-                        tokio::task::yield_now().await;
+                    let last = setup.remaining_applications.fetch_sub(1, Ordering::AcqRel) == 1;
+                    if let Some(lifecycle) = &setup.lifecycle {
+                        lifecycle.callback_done(last).await;
+                    } else {
+                        while setup.remaining_applications.load(Ordering::Acquire) != 0 {
+                            tokio::task::yield_now().await;
+                        }
                     }
                 })
                 .await;
@@ -662,6 +705,14 @@ impl DpdkApp {
                     tokio::task::yield_now().await;
                 }
             };
+            if let Some(interrupt) = interrupt {
+                if let Err(error) = interrupt.run(&setup, reactor, work).await {
+                    setup.fail(format!("Port {} queue {queue_id}: {error}", setup.port_id));
+                }
+                return;
+            }
+            let cancel = Rc::new(Cell::new(false));
+            let mut polling = Box::pin(reactor.run(cancel.clone()));
             let mut reactor_finished = false;
             tokio::select! {
                 _ = work => {}

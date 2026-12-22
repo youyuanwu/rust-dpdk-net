@@ -60,11 +60,14 @@ UDP binds remain available but do not guarantee client reply placement.
 Peer changes, IPv6 RSS clients, and fragmented UDP are unsupported. See
 [UDP client semantics and qualification](Design/App.md#fixed-peer-udp-clients).
 
-### Continuous Polling Overhead
+### Idle CPU and RX interrupts
 
-The current reactor busy polls and can consume a full core even when idle.
-It does not yet use DPDK RX interrupts to sleep on supported devices. See the
-[adaptive polling proposal](Design/AdaptivePolling.md).
+Busy polling is the default and can consume a full core even when idle.
+`DpdkApp` offers experimental [interrupt and adaptive modes](Design/AdaptivePolling.md)
+for virtio, mlx5 and MANA with dedicated RX interrupt descriptors. Unsupported
+configurations fail startup rather than silently falling back. Hardware
+qualification is pending. Self-waking tasks, TX backpressure and shutdown
+draining can still keep a worker busy.
 
 ## Protocol Limitations
 

@@ -53,6 +53,7 @@ fn prepare_software_model(
         ip: SERVER,
         gateway: PEER,
         lcores: Lcore::all().collect(),
+        interrupts: None,
         fragments: Some(FragmentSetup {
             rss,
             config: fragment_config(),
@@ -253,8 +254,10 @@ fn reactor_preserves_monotonic_fragment_deadlines(
         &mut device,
         Instant::from(std::time::Instant::now()),
     );
+    let mut reactor = Reactor::new(device, iface);
+    assert_eq!(reactor.poll_delay(now), Some(Duration::from_millis(60_001)));
     let cancel = Rc::new(Cell::new(false));
-    let mut reactor = Box::pin(Reactor::new(device, iface).run(cancel.clone()));
+    let mut reactor = Box::pin(reactor.run(cancel.clone()));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(reactor.as_mut().poll(&mut context).is_pending());
     assert_eq!(
@@ -314,6 +317,7 @@ fn buffered_fragments_progress_during_tx_backpressure(
             .enqueue(Packet::new(pool, &marker)?)
             .map_err(|_| "TX ring filled before its configured capacity")?;
     }
+
     assert!(port.tx[0].enqueue(Packet::new(pool, &marker)?).is_err());
     for _ in 0..256 {
         zero.transmit(Instant::from_millis(0))
@@ -350,6 +354,41 @@ fn buffered_fragments_progress_during_tx_backpressure(
     assert!(port.rx.iter().chain(&port.tx).all(|ring| ring.is_empty()));
     assert_eq!(pool.avail_count(), available);
     Ok(())
+}
+
+fn sleeping_owner_expires_fragments_after_callback_returns(
+    port: &RingPort,
+    pool: &Arc<MemPool>,
+    rss: Arc<Ipv4TcpRss>,
+) -> dpdk_net::Result<()> {
+    let available = pool.avail_count();
+    let mut prepared = prepare_software_model(port, pool.clone(), rss)?;
+    let (zero, _signal_zero) = Interrupt::ring(std::num::NonZeroU32::MIN)?;
+    let (one, _signal_one) = Interrupt::ring(std::num::NonZeroU32::MIN)?;
+    prepared.interrupts = Some(vec![zero, one]);
+    let fragments = split_ipv4(&tcp_frame(50009, prepared.mac), 24, 1300);
+    port.rx[0]
+        .enqueue(Packet::new(pool, &fragments[0])?)
+        .map_err(|_| "Idle expiry RX ring full")?;
+    assert_eq!(pool.avail_count(), available - 1);
+
+    // Neither queue receives a notification. Queue zero's own deadline must
+    // release the retained packet while queue one's callback keeps it alive.
+    let pool = pool.clone();
+    DpdkApp::run_prepared(prepared, move |ctx| {
+        let pool = pool.clone();
+        async move {
+            if ctx.queue_id == 1 {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while pool.avail_count() != available {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("Idle reassembly owner missed the expiry timer");
+            }
+        }
+    })
 }
 
 async fn serve(
@@ -667,6 +706,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
     device_ingress_contracts(&server, &pool, rss.clone())?;
     reactor_preserves_monotonic_fragment_deadlines(&server, &pool, rss.clone())?;
     buffered_fragments_progress_during_tx_backpressure(&server, &pool, rss.clone())?;
+    sleeping_owner_expires_fragments_after_callback_returns(&server, &pool, rss.clone())?;
     let server = Arc::new(server);
     let peer_port = Arc::new(peer_port);
     let zero_finished = Arc::new(AtomicBool::new(false));
@@ -731,7 +771,8 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
     tcp_rss::group_shutdown_cancels_tasks_and_reports_escaped_sockets()?;
     tcp_rss::busy_worker_launch_does_not_join_unrelated_work()?;
     tcp_rss::unsupported_startup_and_worker_panic_fail_closed()?;
-    udp_rss::clients_follow_udp_reverse_tuples(false)?;
-    udp_rss::clients_follow_udp_reverse_tuples(true)?;
+    udp_rss::clients_follow_udp_reverse_tuples(false, false)?;
+    udp_rss::clients_follow_udp_reverse_tuples(true, false)?;
+    udp_rss::clients_follow_udp_reverse_tuples(false, true)?;
     Ok(())
 }

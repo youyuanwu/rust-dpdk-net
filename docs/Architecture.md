@@ -205,9 +205,9 @@ impl Reactor<DpdkDevice> {
 }
 ```
 
-**Why continuous polling?** The current reactor polls DPDK RX queues continuously
-to avoid wakeup latency. Some drivers also support RX interrupts while idle;
-see the [adaptive polling proposal](Design/AdaptivePolling.md).
+**Why continuous polling?** The default reactor polls DPDK RX queues continuously
+to avoid wakeup latency. `DpdkApp` can instead use [interrupt-assisted polling](Design/AdaptivePolling.md)
+to wait for RX, application work or protocol deadlines when idle.
 
 ### TcpStream / TcpListener
 

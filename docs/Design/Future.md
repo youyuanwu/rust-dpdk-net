@@ -319,11 +319,10 @@ impl EthDev {
 
 ### 4.2 Interrupt-Assisted RX
 
-**Current State:** Low-level [RX interrupt support](../../dpdk-net/src/api/rte/interrupt.rs)
-is available for qualification. The application runner still busy polls.
+**Current State:** `DpdkApp` offers experimental [adaptive polling](AdaptivePolling.md)
+using ethdev RX queue interrupts without eventdev. Busy polling remains the default.
 
-**Proposal:** [Adaptive polling](AdaptivePolling.md) uses ethdev RX queue
-interrupts while idle and busy polling under load. It does not require eventdev.
+**Remaining work:** Qualify real devices and measure throughput and wake latency.
 
 **Trade-off:** Adds latency when transitioning from interrupt to poll mode.
 

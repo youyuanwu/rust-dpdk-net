@@ -3,6 +3,7 @@ use dpdk_net::socket::{MAX_UDP_DATAGRAM_SIZE, UdpSocket};
 use smoltcp::socket::udp;
 use smoltcp::wire::{IpEndpoint, UdpPacket};
 use std::collections::BTreeSet;
+use std::os::unix::net::UnixDatagram;
 use std::task::Poll;
 
 const SERVICE: u16 = 9000;
@@ -20,6 +21,7 @@ struct Fabric {
     ports: [BTreeSet<u16>; 2],
     bytes: [usize; 2],
     datagrams: [usize; 2],
+    interrupts: Vec<UnixDatagram>,
 }
 
 impl Fabric {
@@ -56,6 +58,9 @@ impl Fabric {
             self.client.rx[queue]
                 .enqueue(packet)
                 .map_err(|_| "UDP client RX full")?;
+            if let Some(interrupt) = self.interrupts.get(queue) {
+                interrupt.send(&[1])?;
+            }
         }
         Ok(())
     }
@@ -124,7 +129,10 @@ impl Fabric {
     }
 }
 
-pub(super) fn clients_follow_udp_reverse_tuples(routed: bool) -> dpdk_net::Result<()> {
+pub(super) fn clients_follow_udp_reverse_tuples(
+    routed: bool,
+    adaptive: bool,
+) -> dpdk_net::Result<()> {
     let _watchdog = Watchdog::new(Duration::from_secs(20))?;
     let remote = if routed { ROUTED } else { PEER };
     if routed {
@@ -143,6 +151,16 @@ pub(super) fn clients_follow_udp_reverse_tuples(routed: bool) -> dpdk_net::Resul
     let available = pool.avail_count();
     let mut client = RingPort::new(&name, 2, 256, &pool, Some(&pool))?;
     client.start(&pool)?;
+    let mut signals = Vec::new();
+    let mut interrupts = Vec::new();
+    if adaptive {
+        for _ in 0..2 {
+            let (interrupt, signal) = Interrupt::ring(std::num::NonZeroU32::new(3).unwrap())?;
+            signal.set_write_timeout(Some(Duration::from_secs(2)))?;
+            signals.push(signal);
+            interrupts.push(interrupt);
+        }
+    }
     let workers = PreparedWorkers {
         port_id: client.dev.port_id(),
         pool: pool.clone(),
@@ -150,6 +168,7 @@ pub(super) fn clients_follow_udp_reverse_tuples(routed: bool) -> dpdk_net::Resul
         ip: SERVER,
         gateway: PEER,
         lcores: Lcore::all().collect(),
+        interrupts: adaptive.then_some(interrupts),
         fragments: None,
         tcp_rss: None,
         udp_rss: Some(UdpRssPolicy::for_software_test(
@@ -172,6 +191,7 @@ pub(super) fn clients_follow_udp_reverse_tuples(routed: bool) -> dpdk_net::Resul
             ports: Default::default(),
             bytes: [0; 2],
             datagrams: [0; 2],
+            interrupts: signals,
         };
         let pool = pool.clone();
         let finished = finished.clone();
@@ -223,6 +243,18 @@ pub(super) fn clients_follow_udp_reverse_tuples(routed: bool) -> dpdk_net::Resul
             registered.fetch_add(1, Ordering::AcqRel);
             while registered.load(Ordering::Acquire) != 2 {
                 tokio::task::yield_now().await;
+            }
+            if adaptive {
+                // No peer traffic yet. Local timers must wake sleeping workers
+                // without a background task repeatedly polling the application.
+                let mut polls = 0;
+                let mut timer = std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)));
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    timer.as_mut().poll(cx)
+                })
+                .await;
+                assert!(polls < 32, "Worker spun through {polls} idle polls");
             }
             let mut tasks = tokio::task::JoinSet::new();
             for (index, socket) in sockets.into_iter().enumerate() {
