@@ -4,7 +4,7 @@ use super::interrupt::{IdleWait, Interrupt};
 use dpdk_net::device::DpdkDevice;
 use dpdk_net::runtime::Reactor;
 use std::num::NonZeroU32;
-use std::task::Context;
+use std::task::{Context, Poll};
 use tokio::time::Instant;
 
 /// RX scheduling policy for all queues on an application port.
@@ -15,10 +15,13 @@ pub enum PollMode {
     Busy,
     /// Wait for notifications after the first idle turn.
     Interrupt,
-    /// Keep polling across short gaps before waiting for notifications.
+    /// Wait after `idle_poll_threshold` consecutive idle reactor turns, not
+    /// packets or elapsed microseconds. Progress resets the count.
     Adaptive { idle_poll_threshold: NonZeroU32 },
 }
 
+/// Both waiting modes use the same interrupt path. `Interrupt` is equivalent
+/// to an adaptive threshold of one; `Busy` needs no I/O or timer driver.
 pub(super) enum PollDriver {
     Busy,
     Interrupt(IdleWait),
@@ -46,12 +49,14 @@ impl PollDriver {
         Ok(())
     }
 
+    /// Return `Pending` only after registering the network and timer wakes.
+    /// The worker must also check cancellation before parking.
     pub(super) fn poll_idle(
         &mut self,
         cx: &mut Context<'_>,
         reactor: &mut Reactor<DpdkDevice>,
         active: bool,
-    ) -> dpdk_net::Result<()> {
+    ) -> dpdk_net::Result<Poll<()>> {
         if let Self::Interrupt(idle) = self
             && idle.try_arm(active)?
         {
@@ -64,11 +69,10 @@ impl PollDriver {
                     .poll_wait(cx, now, reactor.poll_delay(timestamp))?
                     .is_pending()
             {
-                return Ok(());
+                return Ok(Poll::Pending);
             }
         }
-        cx.waker().wake_by_ref();
-        Ok(())
+        Ok(Poll::Ready(()))
     }
 
     pub(super) fn close(self) -> dpdk_net::Result<()> {

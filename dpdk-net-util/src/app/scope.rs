@@ -6,13 +6,15 @@ use dpdk_net::runtime::ReactorHandle;
 use std::future::Future;
 use tokio::task::{LocalSet, yield_now};
 
+/// Last owner of the worker's cleanup obligation, not necessarily the last
+/// reactor handle. This guard must survive both the LocalSet and the drain barrier.
 struct SocketScope(ReactorHandle);
 
 impl Drop for SocketScope {
     fn drop(&mut self) {
-        if !self.0.is_shutdown() || self.0.cleanup_pending() || self.0.socket_count() != 0 {
-            self.0.abort_sockets();
-        }
+        // Even a drained worker can buffer RX or replies while peers finish.
+        // Release both batches before an escaped handle outlives the port.
+        self.0.abort_sockets();
     }
 }
 
@@ -29,9 +31,11 @@ where
     let app = LocalSet::new();
     app.run_until(async {
         server(ctx).await;
+        // Keep local tasks running while another worker's callback still needs them.
         group.application_finished().await
     })
     .await?;
+    // Dropping tasks retires their sockets before we check for escaped handles.
     drop(app);
 
     sockets.0.shutdown_sockets();
@@ -45,6 +49,5 @@ where
         )
         .into());
     }
-    drop(sockets);
     group.worker_drained().await
 }

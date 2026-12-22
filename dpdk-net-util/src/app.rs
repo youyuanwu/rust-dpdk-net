@@ -133,6 +133,7 @@ impl DpdkApp {
     /// # Panics
     ///
     /// Panics if:
+    /// - The calling thread is not the EAL main lcore
     /// - IP address is not set
     /// - Gateway is not set
     /// - No lcores are available

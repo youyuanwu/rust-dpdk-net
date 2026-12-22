@@ -1,4 +1,7 @@
 //! Bounded SPSC delivery with an optional sleeping consumer.
+//!
+//! The ring owns the messages; the waker only tells the consumer to poll.
+//! Multiple pushes can share a wake, and busy polling needs no registration.
 
 use atomic_waker::AtomicWaker;
 use std::sync::Arc;
@@ -66,6 +69,7 @@ impl<T> Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
+        // Publish abandonment before waking a receiver that may park again.
         drop(self.ring.take());
         self.ready.wake();
     }

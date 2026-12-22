@@ -8,7 +8,9 @@ Tests: [`app_echo_test.rs`](../../dpdk-net-test/tests/app_echo_test.rs), [`axum_
 
 ## Architecture
 
-Initialize EAL before calling `run()`. Each enabled lcore owns one RX/TX queue
+Call `run()` on the main lcore that initialized EAL. The runner checks this
+before device setup, and each worker verifies its assigned lcore before using
+its queues. Each enabled lcore owns one RX/TX queue
 pair. Only the prepared queue resources and shared configuration cross threads;
 the runtime, reactor, application future and sockets are created on the owner.
 
@@ -22,10 +24,11 @@ the runtime, reactor, application future and sockets are created on the owner.
 | [Network reactor](../../dpdk-net/src/runtime/reactor.rs) | Drive bounded smoltcp turns and expose readiness and deadlines without depending on Tokio. |
 | [Socket ownership](../../dpdk-net/src/runtime/sockets.rs) | Retain TCP/UDP port leases and reclaim retired sockets. |
 
-Workers move through `Starting -> Running -> Draining -> Finished` together.
-The last arrival releases each barrier; failure releases waiters even if a
-worker never launched. Every runtime polls local work before networking so a
-write gets an egress turn before the worker can sleep.
+Workers rendezvous at three async barriers: after startup, after the last
+application callback returns, and after socket and TX cleanup. Each barrier
+is used once. A shared cancellation token releases waiters even if a worker
+never launched. Every runtime polls local work before networking so a write
+gets an egress turn before the worker can sleep.
 
 ## Usage
 
@@ -74,6 +77,11 @@ finish cleanup, then the device is closed. There is no application or cleanup
 timeout. Normal TCP timers still apply, and a peer that never completes an existing
 FIN exchange can keep cleanup waiting.
 
+The socket scope stays alive through the final barrier. An early worker can
+still receive packets or buffer replies under TX backpressure while peers
+drain. At exit it releases both packet batches, even if a reactor handle
+escaped the application.
+
 The DPDK axum/tonic serving wrappers now return `Result` and drain active
 connections after their shutdown future completes. Accept failures are terminal
 and returned to the worker instead of retried indefinitely.
@@ -88,6 +96,10 @@ socket entries remain until their handles are dropped. Rust panics are caught
 before crossing the C lcore callback boundary. See [TCP active opens](TcpActiveOpen.md).
 If worker launch fails, the runner cancels the group and joins only the lcores it
 successfully launched; pre-existing work on a busy lcore is not joined.
+On early worker exit, cancellation precedes Tokio runtime destruction so
+blocking tasks can depend on peer cancellation. If dropping the last callback
+reference panics after join, the runner stops and closes the port before
+releasing the mempool and resuming the panic.
 
 ## Fixed-Peer UDP Clients
 

@@ -1,7 +1,8 @@
 //! Ring-backed queue transport, not RSS distribution or TCP integration.
 
 use arrayvec::ArrayVec;
-use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40};
+use dpdk_net::api::Errno;
+use dpdk_net::api::rte::eth::{EthDev, EthDevBuilder, RSS_KEY_40};
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::api::rte::mbuf::Mbuf;
 use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
@@ -71,6 +72,13 @@ fn run_scenario() -> dpdk_net::Result<()> {
     let ports_before = EthDev::count_avail();
     let mut port = RingPort::new(&name, QUEUES, RING_SIZE, &pool, Some(&pool))?;
     port.start(&pool)?;
+    // Both builders must leave the running port usable for the transfers below.
+    for builder in [
+        EthDevBuilder::new(port.dev.port_id()).rx_interrupts(),
+        EthDevBuilder::new(port.dev.port_id()).strict_rss(),
+    ] {
+        assert_eq!(builder.build(&pool).err(), Some(Errno::EBUSY));
+    }
     let port = Arc::new(port);
     for queue in 0..QUEUES {
         for sequence in 0..PACKETS {

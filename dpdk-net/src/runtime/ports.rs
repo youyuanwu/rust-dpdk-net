@@ -49,6 +49,8 @@ pub(crate) struct PortLease<const PROTOCOL: u8> {
     queue: u16,
 }
 
+/// A queue's membership in a shared port registry. Losing one owner closes
+/// admission for all peers because RSS may still steer replies to that queue.
 pub(crate) struct WorkerLease<const PROTOCOL: u8> {
     registry: PortRegistry<PROTOCOL>,
     closed: Arc<AtomicWaker>,
@@ -92,6 +94,7 @@ impl<const PROTOCOL: u8> PortRegistry<PROTOCOL> {
             return;
         }
         let workers = std::mem::take(&mut state.workers);
+        // A woken worker may immediately try to release its port reservations.
         drop(state);
         for closed in workers.into_values() {
             closed.wake();

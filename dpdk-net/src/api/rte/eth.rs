@@ -1,12 +1,14 @@
 // Ethernet Device API
 // See /usr/local/include/rte_ethdev.h
 
+use std::ffi::CStr;
 use std::mem::MaybeUninit;
 
 use dpdk_net_sys::ffi;
 use tracing::{debug, warn};
 
 use super::pktmbuf::MemPool;
+use crate::api::error::check_negative_errno;
 use crate::api::{Result, check_rte_success};
 
 /// Ethernet device port ID
@@ -452,7 +454,7 @@ impl EthDev {
         let ret = unsafe {
             ffi::rte_eth_dev_configure(self.port_id, nb_rx_queues, nb_tx_queues, &raw_conf)
         };
-        check_rte_success(ret)
+        check_negative_errno(ret)
     }
 
     /// Setup an RX queue
@@ -754,14 +756,28 @@ impl EthDevBuilder {
     /// 7. Start the device
     pub fn build(self, mempool: &MemPool) -> Result<EthDev> {
         let dev = EthDev::new(self.port_id);
-        let result = (|| {
-            // Configure device
+        // DPDK 25.11 virtio initializes MSI-X twice if it negotiates RSS with
+        // RX interrupts enabled, overwriting the first set of eventfds.
+        let stage_rss = if self.rx_interrupts && self.eth_conf.rx_mode.mq_mode == RxMqMode::Rss {
+            let driver = dev.info()?.driver_name;
+            !driver.is_null() && unsafe { CStr::from_ptr(driver) } == c"net_virtio"
+        } else {
+            false
+        };
+        let configure = |interrupts| {
             dev.configure_queues(
                 self.nb_rx_queues,
                 self.nb_tx_queues,
                 &self.eth_conf,
-                self.rx_interrupts,
-            )?;
+                interrupts,
+            )
+        };
+        // A rejected first configure (notably EBUSY) gives us no port to roll back.
+        configure(self.rx_interrupts && !stage_rss)?;
+        let result = (|| {
+            if stage_rss {
+                configure(true)?;
+            }
 
             // Setup RX queues
             for q in 0..self.nb_rx_queues {

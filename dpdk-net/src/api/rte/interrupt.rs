@@ -12,12 +12,25 @@ use nix::sys::epoll::{Epoll, EpollCreateFlags};
 use tracing::error;
 
 use super::eth::{EthDev, PortId, QueueId};
+use crate::api::error::check_negative_errno;
 use crate::api::{Errno, Result};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
+    /// Disable masks the queue; DPDK's epoll callback consumes the eventfd.
     Mask,
+    /// Disable retrieves a completion event that the epoll callback leaves unread.
     Completion,
+}
+
+impl Policy {
+    fn for_driver(driver: &CStr) -> Option<Self> {
+        match driver.to_bytes() {
+            b"net_virtio" => Some(Self::Mask),
+            b"mlx5_pci" | b"mlx5_auxiliary" | b"net_mlx5" | b"net_mana" => Some(Self::Completion),
+            _ => None,
+        }
+    }
 }
 
 /// Result of preparing a queue for an interrupt-assisted wait.
@@ -30,6 +43,8 @@ pub enum ArmResult {
     Retry,
 }
 
+/// Software registration state, not a hardware mask. A one-shot completion
+/// may still arrive in `Polling` after a timer or software wake.
 #[derive(PartialEq, Eq)]
 enum State {
     Registered,
@@ -70,33 +85,25 @@ impl NativePort {
     }
 }
 
-// Unlike rte_errno, the negative return value carries the PMD's error on MANA.
-fn check_interrupt(ret: i32) -> Result<()> {
-    if ret < 0 {
-        return Err(Errno::from_raw(-ret));
-    }
-    Ok(())
-}
-
 impl InterruptOps for NativePort {
     fn fd(&self, queue: QueueId) -> RawFd {
         unsafe { ffi::rte_eth_dev_rx_intr_ctl_q_get_fd(self.id, queue) }
     }
 
     fn control(&self, queue: QueueId, epfd: RawFd, op: u32) -> Result<()> {
-        check_interrupt(unsafe {
+        check_negative_errno(unsafe {
             ffi::rte_eth_dev_rx_intr_ctl_q(self.id, queue, epfd, op as i32, std::ptr::null_mut())
         })
     }
 
     fn enable(&mut self, queue: QueueId) -> Result<()> {
         let _lock = self.lock_control();
-        check_interrupt(unsafe { ffi::rte_eth_dev_rx_intr_enable(self.id, queue) })
+        check_negative_errno(unsafe { ffi::rte_eth_dev_rx_intr_enable(self.id, queue) })
     }
 
     fn disable(&mut self, queue: QueueId) -> Result<()> {
         let _lock = self.lock_control();
-        check_interrupt(unsafe { ffi::rte_eth_dev_rx_intr_disable(self.id, queue) })
+        check_negative_errno(unsafe { ffi::rte_eth_dev_rx_intr_disable(self.id, queue) })
     }
 
     fn dispatch(&self, epfd: RawFd) -> Result<bool> {
@@ -148,13 +155,8 @@ impl RxInterrupt {
             return Err(format!("Port {port}: missing RX interrupt driver name").into());
         }
         let driver = unsafe { CStr::from_ptr(info.driver_name) };
-        let policy = match driver.to_bytes() {
-            b"net_virtio" => Policy::Mask,
-            b"net_mlx5" | b"net_mana" => Policy::Completion,
-            _ => {
-                return Err(format!("Port {port}: unsupported RX interrupt PMD {driver:?}").into());
-            }
-        };
+        let policy = Policy::for_driver(driver)
+            .ok_or_else(|| format!("Port {port}: unsupported RX interrupt PMD {driver:?}"))?;
         let ops = NativePort::new(port, info.nb_rx_queues);
         let queues = Registration::register(port, info.nb_rx_queues, policy, ops)?;
         Ok(queues.into_iter().map(Self).collect())
@@ -217,6 +219,8 @@ impl<O: InterruptOps> Registration<O> {
         Ok(registrations)
     }
 
+    /// Report stale notifications even when there is no new epoll edge.
+    /// The caller must recheck RX rather than assume one event per packet.
     fn drain(&mut self) -> Result<bool> {
         let mut pending = false;
         loop {
@@ -270,6 +274,7 @@ impl<O: InterruptOps> Registration<O> {
             State::Polling if self.policy == Policy::Completion => self.drain().map(|_| ()),
             _ => Ok(()),
         };
+        // Attempt DEL even after a finish error, while the private epoll fd is valid.
         let remove = self
             .ops
             .control(self.queue, self.as_raw_fd(), ffi::RTE_INTR_EVENT_DEL);
@@ -331,12 +336,23 @@ mod tests {
                 .borrow_mut()
                 .pop_front()
                 .expect("unexpected disable");
-            check_interrupt(ret)
+            check_negative_errno(ret)
         }
 
         fn dispatch(&self, _: RawFd) -> Result<bool> {
             Ok(self.events.borrow_mut().pop_front().unwrap_or(false))
         }
+    }
+
+    #[test]
+    fn mlx5_bus_driver_names_use_completion_channels() {
+        for driver in [c"mlx5_pci", c"mlx5_auxiliary"] {
+            assert!(matches!(
+                Policy::for_driver(driver),
+                Some(Policy::Completion)
+            ));
+        }
+        assert!(Policy::for_driver(c"mlx5_unknown").is_none());
     }
 
     #[test]
@@ -368,7 +384,9 @@ mod tests {
         let epfd = inner.0.as_raw_fd();
         let fd = notification.as_raw_fd();
         // DPDK retains the event address until DEL. No callback reads this external fd.
-        check_interrupt(unsafe { ffi::rte_epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut event) })?;
+        check_negative_errno(unsafe {
+            ffi::rte_epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut event)
+        })?;
         let mut ready = [EpollEvent::empty()];
         for _ in 0..2 {
             assert_eq!(outer.wait(&mut ready, 0u8)?, 0);
@@ -378,7 +396,9 @@ mod tests {
             assert_eq!(notification.read()?, 1);
             assert!(!port.dispatch(epfd)?);
         }
-        check_interrupt(unsafe { ffi::rte_epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, &mut event) })
+        check_negative_errno(unsafe {
+            ffi::rte_epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, &mut event)
+        })
     }
 
     #[test]

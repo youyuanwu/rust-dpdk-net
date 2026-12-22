@@ -8,6 +8,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Port leases follow socket entries rather than application handles. A TCP
+/// tuple can remain reserved after drop while smoltcp completes the wire close.
 #[derive(Default)]
 pub(super) struct SocketOwnership {
     tcp_leases: HashMap<SocketHandle, Rc<TcpPortLease>>,
@@ -153,6 +155,8 @@ impl<D: Device> ReactorInner<D> {
         handle
     }
 
+    /// UDP can release its port immediately, but the handle still needs its
+    /// socket entry until drop so callers can observe the closed state.
     pub(crate) fn close_udp_socket(&mut self, handle: SocketHandle) {
         self.sockets
             .get_mut::<smoltcp::socket::udp::Socket>(handle)
@@ -184,9 +188,9 @@ impl ReactorHandle {
         inner.shutdown_sockets(false);
     }
 
-    /// Reclaim abandoned socket/packet state after a fatal worker failure.
+    /// Reclaim socket and packet state after a failure or the final drain barrier.
     ///
-    /// Closes the shared TCP group permanently; no wire-close is guaranteed.
+    /// Closes TCP and UDP group admission permanently; no wire-close is guaranteed.
     /// Handle-owned entries remain until their socket handles are dropped.
     pub fn abort_sockets(&self) {
         let mut inner = self.inner.borrow_mut();

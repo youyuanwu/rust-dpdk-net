@@ -25,12 +25,16 @@ const DEFAULT_MBUF_DATA_ROOM_SIZE: u16 = 2048 + DEFAULT_MBUF_HEADROOM as u16;
 /// Default MTU
 const DEFAULT_MTU: usize = 1500;
 
+/// Explicit steering for reassembled packets. Ordinary RSS configuration
+/// alone does not establish that all wire fragments reach queue zero.
 pub(super) struct FragmentSetup {
     pub(super) rss: Arc<Ipv4TcpRss>,
     pub(super) config: Ipv4FragmentConfig,
     pub(super) provenance: &'static str,
 }
 
+/// Port-wide inputs before launch. The position in `lcores`, not the
+/// potentially sparse EAL lcore ID, determines each worker's queue ID.
 pub(super) struct PreparedWorkers {
     pub(super) port_id: u16,
     pub(super) pool: Arc<MemPool>,
@@ -44,6 +48,8 @@ pub(super) struct PreparedWorkers {
     pub(super) interrupts: Option<Vec<Interrupt>>,
 }
 
+/// Shared network identity, packet pool and port reservations. Each worker
+/// builds its own smoltcp interface and socket set from this configuration.
 pub(super) struct Network {
     pub(super) port_id: u16,
     pool: Arc<MemPool>,
@@ -64,6 +70,8 @@ struct UdpSetup {
     rss: UdpRssPolicy,
 }
 
+/// Resources moved together to one lcore. The inbox endpoints and interrupt
+/// registration must belong to the same queue as the RX/TX pair.
 pub(super) struct Worker {
     pub(super) lcore: Lcore,
     pub(super) queue: u16,
@@ -73,7 +81,13 @@ pub(super) struct Worker {
 }
 
 impl DpdkApp {
+    /// Keep the port and pool alive across the entire run, including joins.
+    /// The callback must not return while any worker still uses the device.
     pub(super) fn with_device(self, run: impl FnOnce(PreparedWorkers) -> dpdk_net::Result<()>) {
+        assert!(
+            Lcore::current().is_some_and(|lcore| lcore.is_main()),
+            "DpdkApp::run must be called on the EAL main lcore"
+        );
         let ip_addr = self
             .ip_addr
             .expect("IP address not set. Call ip() before run()");
@@ -122,7 +136,8 @@ impl DpdkApp {
             MemPool::create("dpdk_app_pool", &mempool_config).expect("Failed to create mempool"),
         );
 
-        // Configure ethernet device with RSS if supported
+        // Outbound connections depend on predictable reply placement. Unlike
+        // best-effort server RSS, they require a known key and verified policy.
         let eth_conf = if rss_active {
             let flags = rss_hf::NONFRAG_IPV4_TCP
                 | if udp_active {
@@ -161,48 +176,51 @@ impl DpdkApp {
             .build(&mempool)
             .expect("Failed to configure ethernet device");
 
-        let result = (|| -> dpdk_net::Result<()> {
-            let mac = eth_dev.mac_addr()?;
-            let mac_addr = EthernetAddress(mac.addr_bytes);
+        // The final callback reference can run user Drop code after workers join.
+        // Resume any unwind only after closing the port with its pool still alive.
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> dpdk_net::Result<()> {
+                let mac = eth_dev.mac_addr()?;
+                let mac_addr = EthernetAddress(mac.addr_bytes);
 
-            info!(
-                mac = ?mac_addr,
-                ip = %ip_addr,
-                %gateway,
-                queues = num_queues,
-                "Ethernet device configured"
-            );
+                info!(
+                    mac = ?mac_addr,
+                    ip = %ip_addr,
+                    %gateway,
+                    queues = num_queues,
+                    "Ethernet device configured"
+                );
 
-            run(PreparedWorkers {
-                port_id: self.port_id,
-                pool: mempool.clone(),
-                mac: mac_addr,
-                ip: ip_addr,
-                gateway,
-                lcores,
-                // The runner owns this started port until every worker has joined.
-                interrupts: unsafe { self.poll_mode.register(&eth_dev)? },
-                fragments: None,
-                tcp_rss: if tcp_active {
-                    Some(TcpRssPolicy::query(
-                        self.port_id,
-                        ip_addr,
-                        u16::try_from(num_queues)?,
-                    )?)
-                } else {
-                    None
-                },
-                udp_rss: if udp_active {
-                    Some(UdpRssPolicy::query(
-                        self.port_id,
-                        ip_addr,
-                        u16::try_from(num_queues)?,
-                    )?)
-                } else {
-                    None
-                },
-            })
-        })();
+                run(PreparedWorkers {
+                    port_id: self.port_id,
+                    pool: mempool.clone(),
+                    mac: mac_addr,
+                    ip: ip_addr,
+                    gateway,
+                    lcores,
+                    // The runner owns this started port until every worker has joined.
+                    interrupts: unsafe { self.poll_mode.register(&eth_dev)? },
+                    fragments: None,
+                    tcp_rss: if tcp_active {
+                        Some(TcpRssPolicy::query(
+                            self.port_id,
+                            ip_addr,
+                            u16::try_from(num_queues)?,
+                        )?)
+                    } else {
+                        None
+                    },
+                    udp_rss: if udp_active {
+                        Some(UdpRssPolicy::query(
+                            self.port_id,
+                            ip_addr,
+                            u16::try_from(num_queues)?,
+                        )?)
+                    } else {
+                        None
+                    },
+                })
+            }));
 
         info!("All workers finished, cleaning up");
         let stopped = eth_dev.stop();
@@ -215,6 +233,7 @@ impl DpdkApp {
         }
         drop(mempool);
         result
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
             .and(stopped.map_err(Into::into))
             .and(closed.map_err(Into::into))
             .expect("DPDK application failed");
@@ -223,6 +242,8 @@ impl DpdkApp {
 }
 
 impl PreparedWorkers {
+    /// Validate queue counts and steering before moving any endpoint to a
+    /// worker. A short zip here would silently leave a queue without a wakeup.
     pub(super) fn prepare(self) -> dpdk_net::Result<(Network, Vec<Worker>)> {
         let num_queues = self.lcores.len();
         if num_queues == 0 {
@@ -314,6 +335,7 @@ impl PreparedWorkers {
 }
 
 impl Network {
+    /// Prevent new reservations on peer queues without releasing live leases.
     pub(super) fn close_admission(&self) {
         if let Some(tcp) = &self.tcp {
             tcp.ports.close();
@@ -323,6 +345,7 @@ impl Network {
         }
     }
 
+    /// Construct the non-`Send` network stack on its owner, after lcore launch.
     pub(super) fn reactor(
         &self,
         queue_id: u16,
@@ -346,7 +369,7 @@ impl Network {
                 .expect("Failed to attach fragment dispatch");
         }
 
-        // Configure smoltcp interface
+        // Use the same monotonic time base as reactor turns and idle deadlines.
         let config = Config::new(self.mac.into());
         let mut iface = Interface::new(
             config,
@@ -364,6 +387,8 @@ impl Network {
             .add_default_ipv4_route(self.gateway)
             .unwrap();
 
+        // Attach each protocol's shared port registry before its RSS policy.
+        // The reactor checks the policy against that registry's port, IP and queues.
         let reactor = if let Some(tcp) = &self.tcp {
             Reactor::new_with_tcp_ports(device, iface, tcp.ports.clone())
                 .expect("Failed to attach TCP port registry")

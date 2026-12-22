@@ -14,6 +14,11 @@ use tokio::io::unix::AsyncFd;
 use tokio::time::{Instant, Sleep, sleep_until};
 
 impl PollMode {
+    /// Register queues on the main lcore before distributing them to workers.
+    ///
+    /// # Safety
+    /// The caller must uphold `RxInterrupt::register_port`'s exclusive port
+    /// ownership and lifetime requirements until all registrations are dropped.
     pub(super) unsafe fn register(self, dev: &EthDev) -> dpdk_net::Result<Option<Vec<Interrupt>>> {
         let threshold = match self {
             Self::Busy => return Ok(None),
@@ -35,11 +40,15 @@ impl PollMode {
     }
 }
 
+/// Queue registration in transit. Bind it to Tokio only after the owning
+/// lcore has entered its current-thread runtime.
 pub(super) struct Interrupt {
     threshold: NonZeroU32,
     source: Source,
 }
 
+/// Tokio watches the private epoll fd, never the PMD's notification fd.
+/// Ring tests substitute a socket because the ring PMD has no RX interrupts.
 enum Source {
     Native(RxInterrupt),
     #[cfg(test)]
@@ -94,6 +103,8 @@ impl Source {
     }
 }
 
+/// Worker-local state spanning reactor turns. `waiting` means a successful
+/// arm still needs a matching finish, even if the worker never went to sleep.
 pub(super) struct IdleWait {
     rx: AsyncFd<Source>,
     threshold: NonZeroU32,
@@ -115,6 +126,7 @@ impl IdleWait {
         })
     }
 
+    /// Exercise the control path at startup without waiting for a packet.
     pub(super) fn probe(&mut self) -> dpdk_net::Result<()> {
         if self.rx.get_mut().arm()? == ArmResult::Armed {
             self.rx.get_mut().finish()?;
@@ -136,6 +148,8 @@ impl IdleWait {
         Ok(self.waiting)
     }
 
+    /// Keep the timer alive across `Pending`. Its deadline is relative to the
+    /// reactor's timestamp, not the later instant when Tokio registers it.
     pub(super) fn poll_wait(
         &mut self,
         cx: &mut Context<'_>,
@@ -165,6 +179,7 @@ impl IdleWait {
         // A local task, timer or post-arm recheck can win before RX readiness.
         match self.rx.poll_read_ready_mut(cx)? {
             Poll::Ready(mut ready) => {
+                // Drain the source before clearing Tokio's cached readiness.
                 ready.get_inner_mut().finish()?;
                 ready.clear_ready();
             }

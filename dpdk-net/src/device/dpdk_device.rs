@@ -70,7 +70,6 @@ impl phy::RxToken for DpdkRxToken {
 pub struct DpdkDevice {
     rxq: RxQueue,
     txq: TxQueue,
-    mempool: Arc<MemPool>,
     rx_batch: ArrayVec<Mbuf, 64>,
     tx_batch: ArrayVec<Mbuf, 256>,
     mtu: usize,
@@ -79,6 +78,8 @@ pub struct DpdkDevice {
     arp_fanout: Option<ArpFanout>,
     fragments: Option<FragmentIngress>,
     next_ingress: IngressSource,
+    // Rust drops fields in declaration order. All mbufs must go before their pool.
+    mempool: Arc<MemPool>,
 }
 
 impl DpdkDevice {
@@ -277,6 +278,9 @@ impl DpdkDevice {
             .map_or(Poll::Pending, |ingress| ingress.dispatch.poll_ready(cx))
     }
 
+    /// A turn can consume an incomplete fragment without delivering a frame
+    /// to smoltcp. Count that progress once, and keep retrying buffered TX
+    /// because RX interrupts do not signal free TX descriptors.
     pub(crate) fn needs_poll(&mut self) -> bool {
         let consumed_fragment = self
             .fragments

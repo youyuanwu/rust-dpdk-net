@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant as WallInstant};
 use tokio::runtime::Builder;
 
+mod lifecycle;
 mod tcp_rss;
 mod udp_rss;
 
@@ -696,6 +697,11 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
         (0..128).map(|index| index % 2).collect(),
         2,
     )?);
+
+    lifecycle::reject_unregistered_caller();
+    lifecycle::callback_drop_closes_device(&pool)?;
+    lifecycle::cancel_before_runtime_drop(&server, &pool, rss.clone())?;
+    lifecycle::late_reply_during_drain(&server, &pool, rss.clone())?;
 
     let wrong = Arc::new(Ipv4TcpRss::new(&RSS_KEY_40, vec![0; 128], 1)?);
     let invalid = prepare_software_model(&server, pool.clone(), wrong)?;

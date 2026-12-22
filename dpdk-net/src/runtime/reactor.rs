@@ -265,7 +265,8 @@ impl Reactor<DpdkDevice> {
     }
 
     /// Drive a bounded turn. True means progress or buffered work: poll again
-    /// before sleeping. A false result still requires checking `poll_delay`.
+    /// before sleeping. After arming RX, repeat the turn and check both
+    /// [`Self::poll_software_ready`] and [`Self::poll_delay`] before parking.
     pub fn poll_turn(&mut self, now: Instant) -> bool {
         let progress = self.turn(now, DEFAULT_INGRESS_BATCH_SIZE);
         self.inner.borrow_mut().device.needs_poll() || progress

@@ -3,87 +3,54 @@
 use super::setup::{Network, PreparedWorkers};
 use crate::WorkerContext;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use tokio::sync::Barrier;
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Starting,
-    Running,
-    Draining,
-    Finished,
-    Failed,
-}
-
-struct Stage {
-    phase: Phase,
-    remaining: usize,
-}
-
-/// Each worker arrives exactly once at startup, callback completion and
-/// drain completion. Failure releases the barrier even on a partial launch.
-struct Lifecycle {
-    workers: usize,
-    stage: watch::Sender<Stage>,
-}
-
-impl Lifecycle {
-    fn new(workers: usize) -> Self {
-        Self {
-            workers,
-            stage: watch::Sender::new(Stage {
-                phase: Phase::Starting,
-                remaining: workers,
-            }),
-        }
-    }
-
-    async fn arrive(&self, expected: Phase) -> dpdk_net::Result<()> {
-        self.stage.send_if_modified(|stage| {
-            if stage.phase == Phase::Failed {
-                return false;
-            }
-            assert!(
-                stage.phase == expected,
-                "Worker arrived at the wrong group barrier"
-            );
-            stage.remaining -= 1;
-            if stage.remaining != 0 {
-                return false;
-            }
-            stage.phase = match expected {
-                Phase::Starting => Phase::Running,
-                Phase::Running => Phase::Draining,
-                Phase::Draining => Phase::Finished,
-                Phase::Finished | Phase::Failed => unreachable!(),
-            };
-            stage.remaining = self.workers;
-            true
-        });
-        let mut receiver = self.stage.subscribe();
-        let next = receiver.wait_for(|stage| stage.phase != expected).await?;
-        if next.phase == Phase::Failed {
-            return Err("Cancelled after worker failure".into());
-        }
-        Ok(())
-    }
-
-    fn fail(&self) {
-        self.stage.send_replace(Stage {
-            phase: Phase::Failed,
-            remaining: 0,
-        });
+// Barrier::wait is not cancel-safe. Each barrier is used once, and cancellation
+// permanently ends the group, so no future wait can reuse a cancelled arrival.
+async fn wait_for_workers(
+    barrier: &Barrier,
+    cancellation: &CancellationToken,
+) -> dpdk_net::Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err("Cancelled after worker failure".into()),
+        _ = barrier.wait() => Ok(()),
     }
 }
 
+/// Coordinates one port's lcores. Cancellation releases waiters even if a
+/// worker never launched; diagnostics are collected until all launched lcores join.
 pub(super) struct WorkerGroup {
     pub(super) network: Network,
-    lifecycle: Lifecycle,
+    ready: Barrier,
+    applications_done: Barrier,
+    workers_drained: Barrier,
+    drained: AtomicBool,
+    // Polling CancellationToken takes a mutex. Active workers only need a
+    // flag; parked workers and barrier waiters also need a notification.
+    cancelling: AtomicBool,
+    cancellation: CancellationToken,
     failure: Mutex<Option<String>>,
 }
 
 impl WorkerGroup {
+    pub(super) fn new(network: Network, workers: usize) -> Self {
+        Self {
+            network,
+            ready: Barrier::new(workers),
+            applications_done: Barrier::new(workers),
+            workers_drained: Barrier::new(workers),
+            drained: AtomicBool::new(false),
+            cancelling: AtomicBool::new(false),
+            cancellation: CancellationToken::new(),
+            failure: Mutex::new(None),
+        }
+    }
+
     pub(super) fn run<F, Fut>(prepared: PreparedWorkers, server: F) -> dpdk_net::Result<()>
     where
         F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
@@ -94,11 +61,7 @@ impl WorkerGroup {
             .iter()
             .position(|worker| worker.lcore.is_main())
             .ok_or("Main lcore is missing from the worker group")?;
-        let group = Arc::new(Self {
-            network,
-            lifecycle: Lifecycle::new(workers.len()),
-            failure: Mutex::new(None),
-        });
+        let group = Arc::new(Self::new(network, workers.len()));
         let main = workers.remove(main);
         let server = Arc::new(server);
         let mut launched = Vec::with_capacity(workers.len());
@@ -112,7 +75,7 @@ impl WorkerGroup {
             }
             launched.push(lcore);
         }
-        if group.lifecycle.stage.borrow().phase != Phase::Failed {
+        if !group.is_cancelled() {
             main.run(&group, &*server);
         }
         // Never wait on an unrelated lcore whose launch returned EBUSY.
@@ -131,27 +94,39 @@ impl WorkerGroup {
     }
 
     pub(super) async fn ready(&self) -> dpdk_net::Result<()> {
-        self.lifecycle.arrive(Phase::Starting).await
+        wait_for_workers(&self.ready, &self.cancellation).await
     }
 
     pub(super) async fn application_finished(&self) -> dpdk_net::Result<()> {
-        self.lifecycle.arrive(Phase::Running).await
+        wait_for_workers(&self.applications_done, &self.cancellation).await
     }
 
     pub(super) async fn worker_drained(&self) -> dpdk_net::Result<()> {
-        self.lifecycle.arrive(Phase::Draining).await
+        wait_for_workers(&self.workers_drained, &self.cancellation).await?;
+        // Any worker can leave first. Publish completion before its socket
+        // scope closes shared admission, not just on the barrier leader.
+        self.drained.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub(super) fn drained(&self) -> bool {
-        self.lifecycle.stage.borrow().phase == Phase::Finished
+        self.drained.load(Ordering::Acquire)
+    }
+
+    /// Signal peers even when unwinding has not yet reached the panic handler
+    /// that records the error in `fail`.
+    pub(super) fn cancel(&self) {
+        self.cancelling.store(true, Ordering::Release);
+        self.cancellation.cancel();
+        self.network.close_admission();
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelling.load(Ordering::Acquire)
     }
 
     pub(super) async fn cancelled(&self) {
-        let mut receiver = self.lifecycle.stage.subscribe();
-        receiver
-            .wait_for(|stage| stage.phase == Phase::Failed)
-            .await
-            .expect("Worker group holds the lifecycle sender");
+        self.cancellation.cancelled().await;
     }
 
     pub(super) fn fail(&self, message: String) {
@@ -165,8 +140,7 @@ impl WorkerGroup {
             None => *failure = Some(message),
         }
         drop(failure);
-        self.lifecycle.fail();
-        self.network.close_admission();
+        self.cancel();
     }
 }
 
@@ -174,22 +148,7 @@ impl WorkerGroup {
 mod tests {
     use super::*;
     use std::pin::pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
-
-    #[test]
-    fn each_phase_waits_for_all_workers_before_releasing_early_arrivals() {
-        let lifecycle = Lifecycle::new(2);
-        let mut cx = Context::from_waker(Waker::noop());
-        for phase in [Phase::Starting, Phase::Running, Phase::Draining] {
-            let mut first = pin!(lifecycle.arrive(phase));
-            assert!(first.as_mut().poll(&mut cx).is_pending());
-            let last = pin!(lifecycle.arrive(phase));
-            assert!(matches!(last.poll(&mut cx), Poll::Ready(Ok(()))));
-            assert!(matches!(first.poll(&mut cx), Poll::Ready(Ok(()))));
-        }
-        assert!(lifecycle.stage.borrow().phase == Phase::Finished);
-    }
 
     #[test]
     fn failed_launch_releases_waiters_and_rejects_late_arrivals() {
@@ -200,16 +159,17 @@ mod tests {
             }
         }
 
-        let lifecycle = Lifecycle::new(3);
+        let ready = Barrier::new(2);
+        let cancellation = CancellationToken::new();
         let signaled = Arc::new(Flag(AtomicBool::new(false)));
         let waker = Waker::from(signaled.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut first = pin!(lifecycle.arrive(Phase::Starting));
+        let mut first = pin!(wait_for_workers(&ready, &cancellation));
         assert!(first.as_mut().poll(&mut cx).is_pending());
-        lifecycle.fail();
+        cancellation.cancel();
         assert!(signaled.0.load(Ordering::Acquire));
         assert!(matches!(first.poll(&mut cx), Poll::Ready(Err(_))));
-        let late = pin!(lifecycle.arrive(Phase::Starting));
+        let late = pin!(wait_for_workers(&ready, &cancellation));
         assert!(matches!(late.poll(&mut cx), Poll::Ready(Err(_))));
     }
 }

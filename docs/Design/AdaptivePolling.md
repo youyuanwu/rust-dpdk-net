@@ -83,8 +83,14 @@ to amortize driver polls; batching must not starve application tasks.
 1. Use [EthDevBuilder::rx_interrupts](../../dpdk-net/src/api/rte/eth.rs)
    for waiting modes. It sets `intr_conf.rxq = 1` before `rte_eth_dev_configure()`
    without changing the public `EthConf` fields, RSS flags or descriptor counts.
+   For virtio with RSS, first configure the same queues and RSS settings with
+   RX interrupts off, then enable them before queue setup. DPDK 25.11.3
+   [reinitializes virtio when RSS changes](https://github.com/DPDK/dpdk/blob/v25.11.3/drivers/net/virtio/virtio_ethdev.c#L2268),
+   which otherwise allocates MSI-X eventfds twice. Roll back only after the
+   first configuration succeeds; `-EBUSY` must leave the running port alone.
 2. After port start and **before launching workers**, the main lcore selects
-   a qualified driver policy and collects `rte_eth_dev_rx_intr_ctl_q_get_fd()`
+   the driver policy from the ethdev name (including `mlx5_pci` and
+   `mlx5_auxiliary`) and collects `rte_eth_dev_rx_intr_ctl_q_get_fd()`
    for every queue. Reject negative or duplicate descriptors before registering
    any queue. Require exclusive use of independent RX vectors. A successful
    registration is not proof of exclusivity: DPDK 25.11.3
@@ -104,8 +110,8 @@ to amortize driver polls; batching must not starve application tasks.
    Verify enable succeeds, then finish the probe with the driver-specific
    sequence below. Do not require a packet to arrive for startup to succeed.
 
-Start callbacks only after all workers report ready. Use an abortable startup
-wait, not a fixed barrier: a failed launch means a worker will never arrive.
+Start callbacks only after all workers report ready. Race the startup barrier
+against group cancellation: a failed launch means a worker will never arrive.
 On failure, wake and join launched workers, unwind registrations including
 those never transferred, and report the port, queue, operation and cause.
 Reject unknown interrupt semantics, insufficient vectors and `-ENOTSUP`
@@ -196,9 +202,11 @@ which drains queued frames before observing disconnection exactly once.
 Neither the producer nor the reactor needs a
 table of peer wakers or a stable task identity across waits.
 
-The [worker group](../../dpdk-net-util/src/app/group.rs) broadcasts
-startup, draining and failure through a Tokio watch channel. Its retained
-phase also covers late subscribers. TCP and UDP admission can close separately
+The [worker group](../../dpdk-net-util/src/app/group.rs) uses separate Tokio
+barriers for startup, callback completion and drain completion. Each wait
+also observes the group's cancellation token. Cancellation is terminal, so
+no barrier is reused after a waiter is cancelled. Active workers check an
+atomic flag and poll the token only before parking. TCP and UDP admission can close separately
 when a worker lease or reactor is dropped. On first closure,
 [`PortRegistry::close`](../../dpdk-net/src/runtime/ports.rs) publishes the
 closed flag, releases the registry lock and notifies the attached leases.
@@ -243,7 +251,9 @@ teardown. Apply the same ordering to cancellation and partial startup.
    rather than repolling ready futures. Keep busy-mode tests unchanged.
 4. **Driver qualification:** first exercise nested epoll and VFIO eventfd
    handling in the [local QEMU virtio environment](../../tests/infra-local/README.md)
-   with multiple MSI-X vectors. Separately test mlx5 and Azure MANA, including
+   with multiple MSI-X vectors. Compare open eventfd counts before setup and
+   after teardown with RSS and interrupts enabled together. Separately test
+   mlx5 and Azure MANA, including
    the late-completion sequence above. For each PMD record the device, vector
    configuration and queue count. Test single and multiple queues, repeated
    idle-to-burst cycles on each queue independently and explicit rejection of

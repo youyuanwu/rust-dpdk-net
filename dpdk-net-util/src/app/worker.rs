@@ -2,6 +2,7 @@
 
 use super::{group::WorkerGroup, polling::PollDriver, scope, setup::Worker};
 use crate::WorkerContext;
+use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::device::DpdkDevice;
 use dpdk_net::runtime::Reactor;
 use std::future::{Future, poll_fn};
@@ -10,6 +11,16 @@ use std::task::Poll;
 use tokio::runtime::Builder;
 use tokio::time::Instant;
 use tracing::debug;
+
+struct CancelOnEarlyExit<'a>(&'a WorkerGroup);
+
+impl Drop for CancelOnEarlyExit<'_> {
+    fn drop(&mut self) {
+        if !self.0.drained() {
+            self.0.cancel();
+        }
+    }
+}
 
 impl Worker {
     pub(super) fn run<Fut>(self, group: &WorkerGroup, server: &impl Fn(WorkerContext) -> Fut) -> i32
@@ -47,6 +58,9 @@ impl Worker {
     {
         let queue_id = self.queue;
         let lcore = self.lcore;
+        if Lcore::current() != Some(lcore) {
+            return Err(format!("Worker {queue_id} must run on lcore {}", lcore.id()).into());
+        }
         debug!(queue_id, lcore_id = lcore.id(), "Worker starting");
         let reactor = group.network.reactor(queue_id, self.arp, self.fragments);
         let ctx = WorkerContext {
@@ -60,6 +74,9 @@ impl Worker {
             builder.enable_io().enable_time();
         }
         let runtime = builder.build()?;
+        // Runtime drop waits for blocking tasks that may depend on a peer's
+        // cancellation. Signal the group first on both errors and unwinding.
+        let _cancel = CancelOnEarlyExit(group);
         runtime.block_on(async {
             let driver = PollDriver::new(self.interrupt)?;
             let worker = WorkerRuntime { reactor, driver };
@@ -70,6 +87,8 @@ impl Worker {
     }
 }
 
+/// One scheduling loop for all polling modes. The reactor outlives the
+/// application tasks so it can still transmit resets and finish TCP closes.
 struct WorkerRuntime {
     reactor: Reactor<DpdkDevice>,
     driver: PollDriver,
@@ -94,14 +113,16 @@ impl WorkerRuntime {
         group: &WorkerGroup,
         work: impl Future<Output = dpdk_net::Result<()>>,
     ) -> dpdk_net::Result<()> {
+        // No application callback may run until every queue has passed its probe.
         self.driver.probe()?;
         group.ready().await?;
         let handle = self.reactor.handle();
         let mut cancelled = pin!(group.cancelled());
         let mut work = pin!(work);
         poll_fn(|cx| {
+            // Finish the previous wait even if cancellation is what woke us.
             self.driver.resume(cx)?;
-            if cancelled.as_mut().poll(cx).is_ready() {
+            if group.is_cancelled() {
                 return Poll::Ready(Err("Cancelled after worker failure".into()));
             }
             if (handle.tcp_group_closed() || handle.udp_group_closed()) && !group.drained() {
@@ -112,8 +133,14 @@ impl WorkerRuntime {
                 return Poll::Ready(result);
             }
             let progress = self.reactor.poll_turn(Instant::now().into_std().into());
-            self.driver
-                .poll_idle(cx, &mut self.reactor, progress || handle.is_shutdown())?;
+            if self
+                .driver
+                .poll_idle(cx, &mut self.reactor, progress || handle.is_shutdown())?
+                .is_ready()
+                || cancelled.as_mut().poll(cx).is_ready()
+            {
+                cx.waker().wake_by_ref();
+            }
             Poll::Pending
         })
         .await
