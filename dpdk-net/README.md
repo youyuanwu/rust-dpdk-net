@@ -11,6 +11,20 @@ Linux and an installed DPDK development environment; see
 EAL, configure a device and keep the reactor polling while sockets are in use.
 [dpdk-net-util](../dpdk-net-util/README.md) provides an application runner.
 
+## Experimental RX interrupts
+
+`EthDevBuilder::rx_interrupts()` requests RX interrupt vectors. Before workers
+start, `unsafe { RxInterrupt::register_port(&dev) }` creates a registration per
+queue in queue ID order. The caller must own the started port exclusively and
+keep it and EAL alive. Only the queue's worker should arm its registration.
+
+On `ArmResult::Retry`, poll again. On `Armed`, recheck RX and software work
+before waiting for readability on the registration's epoll fd. Call `finish()`
+even when skipping or cancelling the wait, and `close()` before device stop.
+Do not read the PMD's fd directly. The [adaptive polling design](../docs/Design/AdaptivePolling.md)
+describes the driver-specific behavior. Hardware qualification is pending;
+neither this option nor registration makes the current reactor sleep.
+
 ## Examples
 
 ### Server

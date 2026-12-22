@@ -5,6 +5,7 @@
 #include <rte_config.h>
 #include <rte_bus_vdev.h>
 #include <rte_eal.h>
+#include <rte_epoll.h>
 #include <rte_eth_ring.h>
 #include <rte_ethdev.h>
 #include <rte_ip_frag.h>

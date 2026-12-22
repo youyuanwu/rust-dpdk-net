@@ -62,7 +62,9 @@ Peer changes, IPv6 RSS clients, and fragmented UDP are unsupported. See
 
 ### Continuous Polling Overhead
 
-DPDK is poll-based, not interrupt-driven. CPU cores running the reactor are always at 100% utilization even when idle. There is no power-saving mode or interrupt coalescing.
+The current reactor busy polls and can consume a full core even when idle.
+It does not yet use DPDK RX interrupts to sleep on supported devices. See the
+[adaptive polling proposal](Design/AdaptivePolling.md).
 
 ## Protocol Limitations
 

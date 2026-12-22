@@ -8,6 +8,8 @@ pub mod pktmbuf;
 
 pub mod eth;
 
+pub mod interrupt;
+
 pub mod mbuf;
 
 pub mod queue;

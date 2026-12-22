@@ -205,7 +205,9 @@ impl Reactor<DpdkDevice> {
 }
 ```
 
-**Why continuous polling?** DPDK is poll-based, not interrupt-driven. Unlike kernel networking where `epoll` waits for interrupts, DPDK requires active polling to check for new packets.
+**Why continuous polling?** The current reactor polls DPDK RX queues continuously
+to avoid wakeup latency. Some drivers also support RX interrupts while idle;
+see the [adaptive polling proposal](Design/AdaptivePolling.md).
 
 ### TcpStream / TcpListener
 

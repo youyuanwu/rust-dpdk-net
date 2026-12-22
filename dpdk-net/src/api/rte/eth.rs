@@ -236,8 +236,9 @@ impl EthConf {
 
     /// Convert to raw rte_eth_conf
     /// Returns the config and an optional key buffer that must be kept alive
-    fn to_raw(&self) -> (ffi::rte_eth_conf, Option<Vec<u8>>) {
+    fn to_raw(&self, rx_interrupts: bool) -> (ffi::rte_eth_conf, Option<Vec<u8>>) {
         let mut conf: ffi::rte_eth_conf = unsafe { std::mem::zeroed() };
+        conf.intr_conf.set_rxq(u32::from(rx_interrupts));
         conf.link_speeds = self.link_speeds;
         conf.rxmode.mq_mode = self.rx_mode.mq_mode as u32;
         conf.rxmode.mtu = self.rx_mode.mtu;
@@ -436,7 +437,17 @@ impl EthDev {
 
     /// Configure the device
     pub fn configure(&self, nb_rx_queues: u16, nb_tx_queues: u16, conf: &EthConf) -> Result<()> {
-        let (raw_conf, _key_buffer) = conf.to_raw();
+        self.configure_queues(nb_rx_queues, nb_tx_queues, conf, false)
+    }
+
+    fn configure_queues(
+        &self,
+        nb_rx_queues: u16,
+        nb_tx_queues: u16,
+        conf: &EthConf,
+        rx_interrupts: bool,
+    ) -> Result<()> {
+        let (raw_conf, _key_buffer) = conf.to_raw(rx_interrupts);
         // Note: _key_buffer is kept alive until after rte_eth_dev_configure returns
         let ret = unsafe {
             ffi::rte_eth_dev_configure(self.port_id, nb_rx_queues, nb_tx_queues, &raw_conf)
@@ -663,6 +674,7 @@ pub struct EthDevBuilder {
     tx_queue_conf: TxQueueConf,
     promiscuous: bool,
     strict_rss: bool,
+    rx_interrupts: bool,
 }
 
 impl EthDevBuilder {
@@ -677,6 +689,7 @@ impl EthDevBuilder {
             tx_queue_conf: TxQueueConf::default(),
             promiscuous: false,
             strict_rss: false,
+            rx_interrupts: false,
         }
     }
 
@@ -722,6 +735,13 @@ impl EthDevBuilder {
         self
     }
 
+    /// Request RX interrupt vectors at device configuration time.
+    /// This does not arm interrupts or change the reactor's polling policy.
+    pub fn rx_interrupts(mut self) -> Self {
+        self.rx_interrupts = true;
+        self
+    }
+
     /// Build and start the device
     ///
     /// This will:
@@ -736,7 +756,12 @@ impl EthDevBuilder {
         let dev = EthDev::new(self.port_id);
         let result = (|| {
             // Configure device
-            dev.configure(self.nb_rx_queues, self.nb_tx_queues, &self.eth_conf)?;
+            dev.configure_queues(
+                self.nb_rx_queues,
+                self.nb_tx_queues,
+                &self.eth_conf,
+                self.rx_interrupts,
+            )?;
 
             // Setup RX queues
             for q in 0..self.nb_rx_queues {
@@ -789,12 +814,12 @@ impl EthDevBuilder {
 
             Ok(())
         })();
-        if self.strict_rss && result.is_err() {
+        if (self.strict_rss || self.rx_interrupts) && result.is_err() {
             if let Err(error) = dev.stop() {
-                warn!(port = self.port_id, %error, "Failed to stop device after RSS startup failure");
+                warn!(port = self.port_id, %error, "Failed to stop device after startup failure");
             }
             if let Err(error) = dev.close() {
-                warn!(port = self.port_id, %error, "Failed to close device after RSS startup failure");
+                warn!(port = self.port_id, %error, "Failed to close device after startup failure");
             }
         }
         result.map(|()| dev)
@@ -817,4 +842,21 @@ pub fn format_mac_addr(addr: &ffi::rte_ether_addr) -> String {
         addr.addr_bytes[4],
         addr.addr_bytes[5]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rx_interrupt_request_preserves_rss_configuration() {
+        let conf = EthConf::new().rss_with_key();
+        for enabled in [false, true] {
+            let (raw, key) = conf.to_raw(enabled);
+            assert_eq!(raw.intr_conf.rxq(), u32::from(enabled));
+            assert_eq!(raw.rxmode.mq_mode, RxMqMode::Rss as u32);
+            assert_eq!(raw.rx_adv_conf.rss_conf.rss_hf, conf.rss_hf);
+            assert_eq!(key, conf.rss_key);
+        }
+    }
 }
