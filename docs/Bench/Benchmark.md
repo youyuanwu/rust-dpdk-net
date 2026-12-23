@@ -1,6 +1,13 @@
 # dpdk-net benchmark
 Benchmark for different kind of workload, and different setups.
 
+## Local ring benchmark
+
+Compare DPDK mock rings with Tokio on Linux loopback:
+
+- [Setup, workloads, and metrics](Local/README.md)
+- [Results and reproduction commands](Local/Results.md)
+
 ## Single Zone
 Machines are located close to each other, in the same data center.
 ### Http read scenario
