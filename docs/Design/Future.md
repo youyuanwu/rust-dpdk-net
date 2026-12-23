@@ -317,11 +317,12 @@ impl EthDev {
 
 ---
 
-### 4.2 DPDK Event Device (Interrupts)
+### 4.2 Interrupt-Assisted RX
 
-**Current State:** Pure poll mode; 100% CPU even when idle.
+**Current State:** `DpdkApp` offers experimental [adaptive polling](AdaptivePolling.md)
+using ethdev RX queue interrupts without eventdev. Busy polling remains the default.
 
-**Gap:** Event devices allow hybrid interrupt/poll modes for power efficiency.
+**Remaining work:** Qualify real devices and measure throughput and wake latency.
 
 **Trade-off:** Adds latency when transitioning from interrupt to poll mode.
 
@@ -418,5 +419,5 @@ pub struct PerQueueMempool {
 
 ### Phase 4: Advanced Features (Future)
 10. Batch combinators (if demand exists)
-11. Event device for hybrid interrupt/poll
+11. [Interrupt-assisted RX and adaptive polling](AdaptivePolling.md)
 12. Cross-queue connection migration

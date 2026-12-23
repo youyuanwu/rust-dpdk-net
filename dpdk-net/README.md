@@ -11,6 +11,42 @@ Linux and an installed DPDK development environment; see
 EAL, configure a device and keep the reactor polling while sockets are in use.
 [dpdk-net-util](../dpdk-net-util/README.md) provides an application runner.
 
+## Experimental RX interrupts
+
+`EthDevBuilder::rx_interrupts()` requests RX interrupt vectors for waiting modes.
+Before launching workers, `unsafe { mode.register_port(&dev)? }` on
+`dpdk_net::runtime::PollMode` returns one `RxRegistration` per queue in queue
+ID order, or `None` for busy polling. Move each registration to the worker
+that owns the matching queue. Keep the started port exclusively owned and
+EAL alive until all workers have finished.
+
+For a custom executor, implement [Runtime and FdNotifier](src/runtime/notifier.rs)
+or use `dpdk_net_util::TokioRuntime`. The [core poller](src/runtime/polling.rs)
+does not depend on Tokio. Use the same monotonic clock for interface setup,
+`Runtime::now()` and `Runtime::sleep_until()`, including under virtual time.
+On each worker, `NetworkPoller::new(runtime, reactor, registration)` takes
+ownership of the reactor and its optional registration. If notifier registration
+fails, the poller closes the RX source and reports any cleanup error as well.
+For busy polling without a registration, use `NetworkPoller::busy(runtime, reactor)`
+without specifying an RX source type. Use `handle()` to access sockets and
+call `probe()` before starting work.
+
+On each wake, call `resume(cx)` before checking cancellation, poll local tasks,
+then call `poll_network(cx)`. `Ready` means yield and reschedule.
+`Pending` means network wakes are registered; register cancellation before
+parking. Call `close()` before stopping the port.
+
+When using `RxInterrupt` directly instead, poll again on `ArmResult::Retry`.
+On `Armed`, recheck RX and software work before parking. Bound the wait: a PMD
+can discard a burst and return zero while more packets remain. Call `finish()`
+even when skipping or cancelling the wait, and `close()` before device stop.
+Do not read the PMD's fd directly. The [adaptive polling design](../docs/Design/AdaptivePolling.md)
+describes the driver-specific behavior, including a [virtio startup failure
+limitation](../docs/Design/AdaptivePolling.md#virtio-startup-failure-limitation)
+that can leak eventfds on DPDK 25.11.3. Hardware qualification is pending.
+For automatic idle waiting, use the [application polling modes](../dpdk-net-util/README.md#rx-polling-modes)
+instead of manually registering queues. `Reactor::run` still busy polls.
+
 ## Examples
 
 ### Server

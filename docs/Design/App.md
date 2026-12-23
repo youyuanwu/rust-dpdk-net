@@ -2,28 +2,37 @@
 
 High-level application framework using DPDK's native lcore threading model. Each lcore gets its own RX/TX queue, smoltcp network stack, and tokio runtime.
 
-Crate: [`dpdk-net-util`](../../dpdk-net-util/src/app.rs) (`DpdkApp`, `WorkerContext`)  
+Crate: `dpdk-net-util` ([`DpdkApp`](../../dpdk-net-util/src/app.rs), [`WorkerContext`](../../dpdk-net-util/src/context.rs))
+
 Tests: [`app_echo_test.rs`](../../dpdk-net-test/tests/app_echo_test.rs), [`axum_client_test.rs`](../../dpdk-net-test/tests/axum_client_test.rs), [`tonic_grpc_test.rs`](../../dpdk-net-test/tests/tonic_grpc_test.rs), and all async tests in `dpdk-net-test/tests/`
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                         DpdkApp                                 │
-│   ┌─────────────────────────────────────────────────────────┐   │
-│   │  EthDev Setup │ smoltcp Interface │ Reactor per Lcore   │   │
-│   └─────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
-                               │
-                               ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                       Lcore Layer                               │
-│   Main Lcore (0)  │  Worker 1  │  Worker 2  │  Worker N         │
-│   [runs queue 0]  │ [queue 1]  │ [queue 2]  │  [queue N]        │
-└─────────────────────────────────────────────────────────────────┘
-```
+Call `run()` on the main lcore that initialized EAL. The runner checks this
+before device setup, and each worker verifies its assigned lcore before using
+its queues. Each enabled lcore owns one RX/TX queue
+pair. Only the prepared queue resources and shared configuration cross threads;
+the runtime, reactor, application future and sockets are created on the owner.
 
-Lcore count determines queue count (1:1 mapping). EAL must be initialized before calling `run()`.
+| Layer | Responsibility |
+| --- | --- |
+| [Application runner](../../dpdk-net-util/src/app/runner.rs) | Own the device, prepare RSS and interrupts, launch workers and join them on the main lcore. |
+| [Application device](../../dpdk-net-util/src/app/device.rs) | Configure the port and keep its mempool alive through stop and close, including on unwind. |
+| [Network setup](../../dpdk-net-util/src/app/network.rs) | `NetworkSetup::prepare` validates steering and splits resources into one `SharedNetwork` and one `WorkerResources` per lcore. |
+| [Coordination](../../dpdk-net-util/src/app/coordination.rs) | Synchronize workers, signal cancellation and collect errors without depending on a port or reactor. |
+| [Worker runtime](../../dpdk-net-util/src/app/worker.rs) | Drive the `LocalSet` and reactor on one lcore, cancel tasks and drain sockets. |
+| [Tokio adapter](../../dpdk-net-util/src/tokio.rs) | Implement the [worker-local runtime contracts](../../dpdk-net/src/runtime/notifier.rs) with `AsyncFd` and `Sleep`. |
+| [Network polling](../../dpdk-net/src/runtime/polling.rs) | `NetworkPoller` owns the worker's reactor and optional interrupt wait, registers network wakes and acknowledges each arm. |
+| [Network reactor](../../dpdk-net/src/runtime/reactor.rs) | Drive bounded smoltcp turns and expose readiness and deadlines without depending on Tokio. |
+| [Socket ownership](../../dpdk-net/src/runtime/sockets.rs) | Retain TCP/UDP port leases and reclaim retired sockets. |
+
+`SharedState` pairs the shared network with worker coordination. Each lcore
+uses `SharedNetwork::create_reactor` to build its own reactor with its queue
+endpoints. Workers rendezvous at three async barriers: after startup, after the last
+application callback returns, and after socket and TX cleanup. Each barrier
+is used once. A shared cancellation token releases waiters even if a worker
+never launched. Every runtime polls local work before networking so a write
+gets an egress turn before the worker can sleep.
 
 ## Usage
 
@@ -51,7 +60,7 @@ DpdkApp::new()
 
 ## Shutdown
 
-`run()` owns each worker's `LocalSet` and socket scope. A callback returning leaves
+Each worker owns its `LocalSet` and socket cleanup guard. A callback returning leaves
 its local tasks, sockets, and reactor active until all callbacks finish. Applications
 must await work they want to complete gracefully before returning; detached tasks
 do not delay group shutdown.
@@ -65,12 +74,17 @@ Dropping TCP handles transfers cleanup to the reactor. After abandoned sockets
 and buffered TX drain, any still-owned entries fail the group with an explicit
 retained-socket error. Late drops safely remove their entries after reactor stop.
 
-The reactor is polled independently of the application task scope. Callback
-completion triggers group shutdown; a separate worker-completion counter tracks
-socket and buffered-TX cleanup. Every reactor keeps polling until all workers
+The reactor is polled independently of the application task scope. The last
+callback starts group shutdown; the final barrier tracks socket and buffered-TX
+cleanup. Every reactor keeps polling until all workers
 finish cleanup, then the device is closed. There is no application or cleanup
 timeout. Normal TCP timers still apply, and a peer that never completes an existing
 FIN exchange can keep cleanup waiting.
+
+The socket cleanup guard stays alive through the final barrier. An early worker can
+still receive packets or buffer replies under TX backpressure while peers
+drain. At exit it releases both packet batches, even if a reactor handle
+escaped the application.
 
 The DPDK axum/tonic serving wrappers now return `Result` and drain active
 connections after their shutdown future completes. Accept failures are terminal
@@ -86,6 +100,11 @@ socket entries remain until their handles are dropped. Rust panics are caught
 before crossing the C lcore callback boundary. See [TCP active opens](TcpActiveOpen.md).
 If worker launch fails, the runner cancels the group and joins only the lcores it
 successfully launched; pre-existing work on a busy lcore is not joined.
+On early worker exit, cancellation precedes Tokio runtime destruction so
+blocking tasks can depend on peer cancellation. After joining workers the
+application explicitly closes the device to report cleanup errors. If setup
+fails after the port starts or the last callback reference panics on drop,
+`AppDevice` stops and closes the port before releasing the mempool.
 
 ## Fixed-Peer UDP Clients
 

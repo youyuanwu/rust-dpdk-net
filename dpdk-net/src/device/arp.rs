@@ -1,7 +1,8 @@
 //! Bounded distribution of received ARP replies from queue zero.
 
-use rtrb::{Consumer, Producer, RingBuffer};
+use super::inbox::{self, Receiver, Sender, TryRecvError, TrySendError};
 use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, EthernetFrame, EthernetProtocol};
+use std::task::{Context, Poll};
 
 /// Maximum pending replies per receiving worker.
 pub const ARP_INBOX_CAPACITY: usize = 64;
@@ -18,8 +19,8 @@ pub struct ArpStats {
 }
 
 enum Endpoint {
-    Sender(Vec<(u16, Producer<[u8; ARP_FRAME_SIZE]>)>),
-    Receiver(Consumer<[u8; ARP_FRAME_SIZE]>),
+    Sender(Vec<(u16, Sender<[u8; ARP_FRAME_SIZE]>)>),
+    Receiver(Receiver<[u8; ARP_FRAME_SIZE]>),
 }
 
 /// One queue's endpoint in a queue-zero ARP-reply fan-out.
@@ -31,15 +32,18 @@ pub struct ArpFanout {
     queue_id: u16,
     endpoint: Endpoint,
     stats: ArpStats,
-    producer_disconnected: bool,
 }
 
 impl ArpFanout {
     /// Create endpoints in the supplied order, including queue zero exactly once.
     pub fn new(queue_ids: &[u16]) -> crate::Result<Vec<Self>> {
-        if queue_ids.len() < 2 || !queue_ids.contains(&0) {
+        let Some(zero) = queue_ids
+            .iter()
+            .position(|&id| id == 0)
+            .filter(|_| queue_ids.len() >= 2)
+        else {
             return Err("ARP fan-out needs at least two queues, including queue zero".into());
-        }
+        };
         for (index, queue) in queue_ids.iter().enumerate() {
             if queue_ids[..index].contains(queue) {
                 return Err(format!("Duplicate ARP queue ID: {queue}").into());
@@ -49,25 +53,25 @@ impl ArpFanout {
         let mut senders = Vec::with_capacity(queue_ids.len() - 1);
         let mut endpoints = Vec::with_capacity(queue_ids.len());
         for &queue_id in queue_ids {
-            let endpoint = if queue_id == 0 {
-                Endpoint::Sender(Vec::new())
-            } else {
-                let (sender, receiver) = RingBuffer::new(ARP_INBOX_CAPACITY);
-                senders.push((queue_id, sender));
-                Endpoint::Receiver(receiver)
-            };
+            if queue_id == 0 {
+                continue;
+            }
+            let (sender, receiver) = inbox::channel(ARP_INBOX_CAPACITY);
+            senders.push((queue_id, sender));
             endpoints.push(Self {
                 queue_id,
-                endpoint,
+                endpoint: Endpoint::Receiver(receiver),
                 stats: ArpStats::default(),
-                producer_disconnected: false,
             });
         }
-        endpoints
-            .iter_mut()
-            .find(|endpoint| endpoint.queue_id == 0)
-            .expect("Queue zero was validated")
-            .endpoint = Endpoint::Sender(senders);
+        endpoints.insert(
+            zero,
+            Self {
+                queue_id: 0,
+                endpoint: Endpoint::Sender(senders),
+                stats: ArpStats::default(),
+            },
+        );
         Ok(endpoints)
     }
 
@@ -77,6 +81,13 @@ impl ArpFanout {
 
     pub fn stats(&self) -> ArpStats {
         self.stats
+    }
+
+    pub(super) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
+        match &self.endpoint {
+            Endpoint::Sender(_) => Poll::Pending,
+            Endpoint::Receiver(inbox) => inbox.poll_ready(cx),
+        }
     }
 
     pub(crate) fn forward(&mut self, bytes: &[u8]) {
@@ -112,26 +123,23 @@ impl ArpFanout {
         let mut reply = [0; ARP_FRAME_SIZE];
         reply.copy_from_slice(&bytes[..ARP_FRAME_SIZE]);
         for (queue_id, sender) in senders {
-            if sender.is_abandoned() {
-                self.stats.disconnected += 1;
-                if self.stats.disconnected.is_power_of_two() {
-                    tracing::warn!(
-                        queue_id,
-                        dropped = self.stats.disconnected,
-                        "ARP recipient disconnected; dropping its reply copy"
-                    );
+            let (dropped, message) = match sender.try_send(reply) {
+                Ok(()) => {
+                    self.stats.forwarded += 1;
+                    continue;
                 }
-            } else if sender.push(reply).is_err() {
-                self.stats.overflow += 1;
-                if self.stats.overflow.is_power_of_two() {
-                    tracing::warn!(
-                        queue_id,
-                        dropped = self.stats.overflow,
-                        "ARP inbox full; dropping newest copy and leaving discovery to retry"
-                    );
-                }
-            } else {
-                self.stats.forwarded += 1;
+                Err(TrySendError::Disconnected(_)) => (
+                    &mut self.stats.disconnected,
+                    "ARP recipient disconnected; dropping its reply copy",
+                ),
+                Err(TrySendError::Full(_)) => (
+                    &mut self.stats.overflow,
+                    "ARP inbox full; dropping newest copy and leaving discovery to retry",
+                ),
+            };
+            *dropped += 1;
+            if dropped.is_power_of_two() {
+                tracing::warn!(queue_id, dropped = *dropped, "{message}");
             }
         }
     }
@@ -140,20 +148,18 @@ impl ArpFanout {
         let Endpoint::Receiver(receiver) = &mut self.endpoint else {
             return None;
         };
-        match receiver.pop() {
+        match receiver.try_recv() {
             Ok(reply) => {
                 self.stats.received += 1;
                 Some(reply)
             }
-            Err(_) => {
-                if receiver.is_abandoned() && !self.producer_disconnected {
-                    self.producer_disconnected = true;
-                    self.stats.disconnected += 1;
-                    tracing::warn!(
-                        queue_id = self.queue_id,
-                        "ARP queue zero disconnected; new neighbor resolution needs its return"
-                    );
-                }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.stats.disconnected += 1;
+                tracing::warn!(
+                    queue_id = self.queue_id,
+                    "ARP queue zero disconnected; new neighbor resolution needs its return"
+                );
                 None
             }
         }
@@ -210,6 +216,40 @@ mod tests {
         }
         assert!(first.receive().is_none());
         assert!(second.receive().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn forwarded_reply_wakes_only_the_waiting_inbox() -> crate::Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Wake, Waker};
+
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let mut endpoints = ArpFanout::new(&[0, 7, 2])?;
+        let mut other = endpoints.pop().unwrap();
+        let mut waiting = endpoints.pop().unwrap();
+        let mut sender = endpoints.pop().unwrap();
+        let count = Arc::new(Count(0.into()));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        for sequence in 1..=2 {
+            assert!(waiting.poll_ready(&mut cx).is_pending());
+            sender.forward(&reply(sequence));
+            assert_eq!(count.0.load(Ordering::Relaxed), usize::from(sequence));
+            assert_eq!(waiting.receive(), Some(reply(sequence)));
+        }
+        // The other queue received both messages before it tried to park.
+        assert!(other.poll_ready(&mut cx).is_ready());
+        assert_eq!(other.receive(), Some(reply(1)));
+        assert_eq!(other.receive(), Some(reply(2)));
         Ok(())
     }
 

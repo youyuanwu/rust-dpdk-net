@@ -12,6 +12,14 @@ pub fn check_rte_success(ret: i32) -> Result<()> {
     if ret < 0 { Err(rte_errno()) } else { Ok(()) }
 }
 
+/// Ethdev operations that return -errno need not update the per-lcore rte_errno.
+pub(crate) fn check_negative_errno(ret: i32) -> Result<()> {
+    if ret < 0 {
+        return Err(Errno::from_raw(-ret));
+    }
+    Ok(())
+}
+
 // Currently dpdk has only few error codes defined in rte_errno.h
 // So we ignore them for now.
 // See: /usr/local/include/rte_errno.h

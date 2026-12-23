@@ -39,14 +39,15 @@ pub(super) fn reference_reply_queue(
     reta[hash as usize & (reta.len() - 1)]
 }
 
-fn prepared(port: &RingPort, pool: Arc<MemPool>) -> dpdk_net::Result<PreparedWorkers> {
-    Ok(PreparedWorkers {
+fn network_setup(port: &RingPort, pool: Arc<MemPool>) -> dpdk_net::Result<NetworkSetup> {
+    Ok(NetworkSetup {
         port_id: port.dev.port_id(),
         pool,
         mac: EthernetAddress(port.dev.mac_addr()?.addr_bytes),
         ip: SERVER,
         gateway: PEER,
         lcores: Lcore::all().collect(),
+        interrupts: None,
         fragments: None,
         tcp_rss: Some(TcpRssPolicy::for_software_test(
             port.dev.port_id(),
@@ -255,7 +256,7 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
     let available = pool.avail_count();
     let mut client = RingPort::new(&name, 2, 512, &pool, Some(&pool))?;
     client.start(&pool)?;
-    let prepared = prepared(&client, pool.clone())?;
+    let setup = network_setup(&client, pool.clone())?;
     let mut peer = RingPort::new(
         &format!("rss_peer_{}", std::process::id()),
         1,
@@ -291,7 +292,7 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
         let finished = finished.clone();
         std::thread::spawn(move || fabric.run(finished))
     };
-    let result = DpdkApp::run_prepared(prepared, move |ctx| {
+    let result = run_workers(setup, move |ctx| {
         let zero_finished = zero_finished.clone();
         let seen_cancel = seen_cancel.clone();
         let bridge = bridge.clone();
@@ -434,9 +435,9 @@ pub(super) fn group_shutdown_cancels_tasks_and_reports_escaped_sockets() -> dpdk
     let available = pool.avail_count();
     let mut port = RingPort::new(&name, 2, 128, &pool, Some(&pool))?;
     port.start(&pool)?;
-    let workers = prepared(&port, pool.clone())?;
+    let setup = network_setup(&port, pool.clone())?;
     let arp = dpdk_net_test::util::build_arp_reply(
-        workers.mac.0,
+        setup.mac.0,
         SERVER.octets(),
         [2, 0, 0, 0, 0, 2],
         PEER.octets(),
@@ -449,7 +450,7 @@ pub(super) fn group_shutdown_cancels_tasks_and_reports_escaped_sockets() -> dpdk
     let zero_finished = Arc::new(AtomicBool::new(false));
     let probe_requested = Arc::new(AtomicBool::new(false));
     let probe_finished = Arc::new(AtomicBool::new(false));
-    let result = DpdkApp::run_prepared(workers, move |ctx| {
+    let result = run_workers(setup, move |ctx| {
         let dropped = dropped.clone();
         let zero_finished = zero_finished.clone();
         let probe_requested = probe_requested.clone();
@@ -570,7 +571,7 @@ pub(super) fn busy_worker_launch_does_not_join_unrelated_work() -> dpdk_net::Res
     let available = pool.avail_count();
     let mut port = RingPort::new(&name, 2, 128, &pool, Some(&pool))?;
     port.start(&pool)?;
-    let workers = prepared(&port, pool.clone())?;
+    let setup = network_setup(&port, pool.clone())?;
     let lcore = Lcore::workers().next().expect("Missing worker lcore");
     let release = Arc::new(AtomicBool::new(false));
     let released = release.clone();
@@ -583,7 +584,7 @@ pub(super) fn busy_worker_launch_does_not_join_unrelated_work() -> dpdk_net::Res
     let busy = BusyWorker { lcore, release };
     let called = Arc::new(AtomicBool::new(false));
     let report = called.clone();
-    let result = DpdkApp::run_prepared(workers, move |_| {
+    let result = run_workers(setup, move |_| {
         report.store(true, Ordering::Release);
         async {}
     });
@@ -642,7 +643,7 @@ pub(super) fn unsupported_startup_and_worker_panic_fail_closed() -> dpdk_net::Re
     assert!(message.contains("qualified RSS-capable device"));
     assert!(!called.load(Ordering::Acquire));
     let ready = Arc::new(AtomicBool::new(false));
-    let result = DpdkApp::run_prepared(prepared(&port, pool.clone())?, move |ctx| {
+    let result = run_workers(network_setup(&port, pool.clone())?, move |ctx| {
         let ready = ready.clone();
         async move {
             if ctx.queue_id == 0 {
@@ -665,7 +666,7 @@ pub(super) fn unsupported_startup_and_worker_panic_fail_closed() -> dpdk_net::Re
     let ready = Arc::new(AtomicBool::new(false));
     let task_dropped = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
     let report = task_dropped.clone();
-    let result = DpdkApp::run_prepared(prepared(&port, pool.clone())?, move |ctx| {
+    let result = run_workers(network_setup(&port, pool.clone())?, move |ctx| {
         let ready = ready.clone();
         let task_dropped = task_dropped.clone();
         async move {

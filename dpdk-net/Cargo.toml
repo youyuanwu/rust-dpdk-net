@@ -16,7 +16,8 @@ test-utils = []
 [dependencies]
 smoltcp.workspace = true
 arrayvec.workspace = true
-nix = { workspace = true, features = ["sched"] }
+atomic-waker.workspace = true
+nix = { workspace = true, features = ["event", "sched"] }
 futures-io.workspace = true
 futures-core.workspace = true
 dpdk-net-sys.workspace = true

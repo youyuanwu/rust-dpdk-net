@@ -1,0 +1,141 @@
+//! One-shot rendezvous and terminal cancellation shared by all workers.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Barrier;
+use tokio_util::sync::CancellationToken;
+use tracing::error;
+
+// Barrier::wait is not cancel-safe. Each barrier is used once, and cancellation
+// permanently ends the group, so no future wait can reuse a cancelled arrival.
+async fn wait_for_workers(
+    barrier: &Barrier,
+    cancellation: &CancellationToken,
+) -> dpdk_net::Result<()> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err("Cancelled after worker failure".into()),
+        _ = barrier.wait() => Ok(()),
+    }
+}
+
+/// Each application has a fixed set of participants. Cancellation releases
+/// waiters even if a participant never started.
+pub(super) struct Coordination {
+    ready: Barrier,
+    applications_done: Barrier,
+    workers_drained: Barrier,
+    drained: AtomicBool,
+    // Polling CancellationToken takes a mutex. Active workers only need a
+    // flag; parked workers and barrier waiters also need a notification.
+    cancelling: AtomicBool,
+    cancellation: CancellationToken,
+    failure: Mutex<Option<String>>,
+}
+
+impl Coordination {
+    pub(super) fn new(workers: usize) -> Self {
+        Self {
+            ready: Barrier::new(workers),
+            applications_done: Barrier::new(workers),
+            workers_drained: Barrier::new(workers),
+            drained: AtomicBool::new(false),
+            cancelling: AtomicBool::new(false),
+            cancellation: CancellationToken::new(),
+            failure: Mutex::new(None),
+        }
+    }
+
+    /// Collect diagnostics only after every started worker has returned.
+    pub(super) fn result(&self) -> dpdk_net::Result<()> {
+        let failure = self
+            .failure
+            .lock()
+            .expect("Worker failure lock poisoned")
+            .take();
+        match failure {
+            Some(message) => Err(message.into()),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) async fn ready(&self) -> dpdk_net::Result<()> {
+        wait_for_workers(&self.ready, &self.cancellation).await
+    }
+
+    pub(super) async fn application_finished(&self) -> dpdk_net::Result<()> {
+        wait_for_workers(&self.applications_done, &self.cancellation).await
+    }
+
+    pub(super) async fn worker_drained(&self) -> dpdk_net::Result<()> {
+        wait_for_workers(&self.workers_drained, &self.cancellation).await?;
+        // Any worker can leave first. Publish completion before its socket
+        // scope closes shared admission, not just on the barrier leader.
+        self.drained.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn drained(&self) -> bool {
+        self.drained.load(Ordering::Acquire)
+    }
+
+    /// Signal peers even when unwinding has not yet reached the panic handler
+    /// that records the error in `fail`.
+    pub(super) fn cancel(&self) {
+        self.cancelling.store(true, Ordering::Release);
+        self.cancellation.cancel();
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelling.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn cancelled(&self) {
+        self.cancellation.cancelled().await;
+    }
+
+    pub(super) fn fail(&self, message: String) {
+        error!(%message, "Application worker group failed");
+        let mut failure = self.failure.lock().expect("Worker failure lock poisoned");
+        match &mut *failure {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(&message);
+            }
+            None => *failure = Some(message),
+        }
+        drop(failure);
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[test]
+    fn failed_launch_releases_waiters_and_rejects_late_arrivals() {
+        struct Flag(AtomicBool);
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let workers = Coordination::new(2);
+        let signaled = Arc::new(Flag(AtomicBool::new(false)));
+        let waker = Waker::from(signaled.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut first = pin!(workers.ready());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        workers.fail("Launch failed".into());
+        assert!(signaled.0.load(Ordering::Acquire));
+        assert!(matches!(first.poll(&mut cx), Poll::Ready(Err(_))));
+        let late = pin!(workers.ready());
+        assert!(matches!(late.poll(&mut cx), Poll::Ready(Err(_))));
+        assert_eq!(workers.result().unwrap_err().to_string(), "Launch failed");
+    }
+}

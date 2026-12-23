@@ -77,8 +77,7 @@ impl UdpSocket {
                 tracing::warn!(port, error = ?error, "UDP port reservation failed");
                 BindError::InvalidState
             })?;
-        let socket_handle = inner.sockets.add(socket);
-        inner.udp_leases.insert(socket_handle, lease);
+        let socket_handle = inner.add_udp_socket(socket, lease);
 
         Ok(UdpSocket {
             handle: socket_handle,
@@ -206,8 +205,7 @@ impl UdpSocket {
             .map_err(connect_error)?;
         let mut socket = Self::socket(rx_buffer_packets, tx_buffer_packets, max_packet_size);
         socket.bind((local, lease.port)).map_err(io::Error::other)?;
-        let socket_handle = inner.sockets.add(socket);
-        inner.udp_leases.insert(socket_handle, lease);
+        let socket_handle = inner.add_udp_socket(socket, lease);
         Ok(Self {
             handle: socket_handle,
             reactor: handle.inner.clone(),
@@ -283,19 +281,13 @@ impl UdpSocket {
         if inner.socket_scope_closed {
             return;
         }
-        let socket = inner.sockets.get_mut::<udp::Socket>(self.handle);
-        socket.close();
-        inner.udp_leases.remove(&self.handle);
+        inner.close_udp_socket(self.handle);
     }
 }
 
 impl Drop for UdpSocket {
     fn drop(&mut self) {
-        let mut inner = self.reactor.borrow_mut();
-        let socket = inner.sockets.get_mut::<udp::Socket>(self.handle);
-        socket.close();
-        inner.sockets.remove(self.handle);
-        inner.udp_leases.remove(&self.handle);
+        self.reactor.borrow_mut().remove_udp_socket(self.handle);
     }
 }
 

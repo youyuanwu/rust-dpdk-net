@@ -124,7 +124,10 @@ impl Fabric {
     }
 }
 
-pub(super) fn clients_follow_udp_reverse_tuples(routed: bool) -> dpdk_net::Result<()> {
+pub(super) fn clients_follow_udp_reverse_tuples(
+    routed: bool,
+    mode: PollMode,
+) -> dpdk_net::Result<()> {
     let _watchdog = Watchdog::new(Duration::from_secs(20))?;
     let remote = if routed { ROUTED } else { PEER };
     if routed {
@@ -143,13 +146,14 @@ pub(super) fn clients_follow_udp_reverse_tuples(routed: bool) -> dpdk_net::Resul
     let available = pool.avail_count();
     let mut client = RingPort::new(&name, 2, 256, &pool, Some(&pool))?;
     client.start(&pool)?;
-    let workers = PreparedWorkers {
+    let setup = NetworkSetup {
         port_id: client.dev.port_id(),
         pool: pool.clone(),
         mac: EthernetAddress(client.dev.mac_addr()?.addr_bytes),
         ip: SERVER,
         gateway: PEER,
         lcores: Lcore::all().collect(),
+        interrupts: register_ring(mode, &mut client)?,
         fragments: None,
         tcp_rss: None,
         udp_rss: Some(UdpRssPolicy::for_software_test(
@@ -178,7 +182,7 @@ pub(super) fn clients_follow_udp_reverse_tuples(routed: bool) -> dpdk_net::Resul
         std::thread::spawn(move || fabric.run(pool, remote, finished))
     };
     let registered = Arc::new(AtomicUsize::new(0));
-    let result = DpdkApp::run_prepared(workers, move |ctx| {
+    let result = run_workers(setup, move |ctx| {
         let registered = registered.clone();
         async move {
             let endpoint = IpEndpoint::new(remote.into(), SERVICE);
@@ -223,6 +227,18 @@ pub(super) fn clients_follow_udp_reverse_tuples(routed: bool) -> dpdk_net::Resul
             registered.fetch_add(1, Ordering::AcqRel);
             while registered.load(Ordering::Acquire) != 2 {
                 tokio::task::yield_now().await;
+            }
+            if mode != PollMode::Busy {
+                // No peer traffic yet. Local timers must wake sleeping workers
+                // without a background task repeatedly polling the application.
+                let mut polls = 0;
+                let mut timer = std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)));
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    timer.as_mut().poll(cx)
+                })
+                .await;
+                assert!(polls < 32, "Worker spun through {polls} idle polls");
             }
             let mut tasks = tokio::task::JoinSet::new();
             for (index, socket) in sockets.into_iter().enumerate() {

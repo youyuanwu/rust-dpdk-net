@@ -1,7 +1,8 @@
 //! Ring-backed queue transport, not RSS distribution or TCP integration.
 
 use arrayvec::ArrayVec;
-use dpdk_net::api::rte::eth::{EthDev, RSS_KEY_40};
+use dpdk_net::api::Errno;
+use dpdk_net::api::rte::eth::{EthDev, EthDevBuilder, RSS_KEY_40};
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::api::rte::mbuf::Mbuf;
 use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
@@ -57,6 +58,40 @@ fn transfer_packets(port: &RingPort, queue: u16) -> Result<u32, String> {
     Ok(lcore.id())
 }
 
+fn rx_interrupts_are_one_shot(port: &mut RingPort, pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    let mut interrupts = port.enable_rx_interrupts()?;
+    assert!(port.enable_rx_interrupts().is_err());
+    let enqueue = |queue: usize| -> dpdk_net::Result<()> {
+        port.rx[queue]
+            .enqueue(Packet::new(pool, b"RX")?)
+            .map_err(|_| "RX ring full".into())
+    };
+
+    // A packet published before arm is found by the worker's recheck.
+    enqueue(0)?;
+    interrupts[0].arm()?;
+    assert!(port.rx[0].dequeue().is_some());
+    assert_eq!(interrupts[0].finish()?, 0);
+
+    interrupts[0].arm()?;
+    interrupts[1].arm()?;
+    enqueue(0)?;
+    enqueue(0)?;
+    assert_eq!(interrupts[1].finish()?, 0, "Wrong queue signaled");
+    assert_eq!(interrupts[0].finish()?, 1, "Burst was not coalesced");
+    assert!(port.rx[0].dequeue().is_some());
+    assert!(port.rx[0].dequeue().is_some());
+
+    interrupts[0].arm()?;
+    enqueue(0)?;
+    enqueue(1)?;
+    assert_eq!(interrupts[0].finish()?, 1, "Rearm missed a packet");
+    assert_eq!(interrupts[1].finish()?, 0, "Finish left the queue armed");
+    assert!(port.rx[0].dequeue().is_some());
+    assert!(port.rx[1].dequeue().is_some());
+    Ok(())
+}
+
 fn run_scenario() -> dpdk_net::Result<()> {
     let name = format!("mq_{}", std::process::id());
     let _eal = init_eal(&name, QUEUES)?;
@@ -71,6 +106,13 @@ fn run_scenario() -> dpdk_net::Result<()> {
     let ports_before = EthDev::count_avail();
     let mut port = RingPort::new(&name, QUEUES, RING_SIZE, &pool, Some(&pool))?;
     port.start(&pool)?;
+    // Both builders must leave the running port usable for the transfers below.
+    for builder in [
+        EthDevBuilder::new(port.dev.port_id()).rx_interrupts(),
+        EthDevBuilder::new(port.dev.port_id()).strict_rss(),
+    ] {
+        assert_eq!(builder.build(&pool).err(), Some(Errno::EBUSY));
+    }
     let port = Arc::new(port);
     for queue in 0..QUEUES {
         for sequence in 0..PACKETS {
@@ -118,22 +160,29 @@ fn run_scenario() -> dpdk_net::Result<()> {
 
     // Reusing the names proves that native device and ring registrations were removed.
     let mut port = RingPort::new(&name, QUEUES, RING_SIZE, &pool, Some(&pool))?;
+    rx_interrupts_are_one_shot(&mut port, &pool)?;
+    let mut interrupts = port.enable_rx_interrupts()?;
     port.start(&pool)?;
     for sequence in 0..RING_SIZE - 1 {
         port.rx[0]
             .enqueue(Packet::new(&pool, &[u8::try_from(sequence)?])?)
             .unwrap_or_else(|_| panic!("Ring filled before reaching its capacity"));
     }
+    interrupts[0].arm()?;
     let rejected = match port.rx[0].enqueue(Packet::new(&pool, b"unsent")?) {
         Ok(()) => panic!("Full ring accepted an extra packet"),
         Err(packet) => packet,
     };
+    assert_eq!(interrupts[0].finish()?, 0, "Failed enqueue signaled RX");
     assert_eq!(rejected.mbuf.data(), b"unsent");
     assert_eq!(pool.avail_count(), available - RING_SIZE);
     drop(rejected);
+    interrupts[1].arm()?;
     port.tx[1]
         .enqueue(Packet::new(&pool, b"pending TX")?)
         .unwrap_or_else(|_| panic!("Empty TX ring rejected a packet"));
+    assert_eq!(interrupts[1].finish()?, 0, "TX signaled RX");
+    drop(interrupts);
     port.close()?;
     drop(port);
     assert_eq!(pool.avail_count(), available, "Fixture leaked queued mbufs");

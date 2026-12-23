@@ -1,11 +1,13 @@
 use super::port_allocator::PortAllocator;
 use crate::api::{Errno, Result};
 use crate::socket::{ConnectError, ListenError};
+use atomic_waker::AtomicWaker;
 use smoltcp::wire::Ipv4Address;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 /// Protocol-specific port ownership shared by reactors on one port/local address.
 ///
@@ -32,7 +34,7 @@ struct Shared {
 
 struct Reservations {
     ports: BTreeMap<u16, Reservation>,
-    workers: BTreeSet<u16>,
+    workers: BTreeMap<u16, Arc<AtomicWaker>>,
     allocator: PortAllocator,
 }
 
@@ -47,7 +49,12 @@ pub(crate) struct PortLease<const PROTOCOL: u8> {
     queue: u16,
 }
 
-pub(crate) struct WorkerLease<const PROTOCOL: u8>(PortRegistry<PROTOCOL>);
+/// A queue's membership in a shared port registry. Losing one owner closes
+/// admission for all peers because RSS may still steer replies to that queue.
+pub(crate) struct WorkerLease<const PROTOCOL: u8> {
+    registry: PortRegistry<PROTOCOL>,
+    closed: Arc<AtomicWaker>,
+}
 
 impl<const PROTOCOL: u8> PortRegistry<PROTOCOL> {
     /// Create a registry for all queues of one port and one local IPv4 address.
@@ -73,7 +80,7 @@ impl<const PROTOCOL: u8> PortRegistry<PROTOCOL> {
                 closed: AtomicBool::new(false),
                 state: Mutex::new(Reservations {
                     ports: BTreeMap::new(),
-                    workers: BTreeSet::new(),
+                    workers: BTreeMap::new(),
                     allocator: PortAllocator::new(),
                 }),
             }),
@@ -82,8 +89,16 @@ impl<const PROTOCOL: u8> PortRegistry<PROTOCOL> {
 
     /// Stop new allocations across the group. Existing socket leases remain owned.
     pub fn close(&self) {
-        let _state = self.inner.state.lock().expect("Port registry poisoned");
-        self.inner.closed.store(true, Ordering::Release);
+        let mut state = self.inner.state.lock().expect("Port registry poisoned");
+        if self.inner.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let workers = std::mem::take(&mut state.workers);
+        // A woken worker may immediately try to release its port reservations.
+        drop(state);
+        for closed in workers.into_values() {
+            closed.wake();
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -109,10 +124,19 @@ impl<const PROTOCOL: u8> PortRegistry<PROTOCOL> {
             return Err(Errno::EINVAL);
         };
         let mut state = self.inner.state.lock().expect("Port registry poisoned");
-        if port != expected || queue >= queues || self.is_closed() || !state.workers.insert(queue) {
+        if port != expected
+            || queue >= queues
+            || self.is_closed()
+            || state.workers.contains_key(&queue)
+        {
             return Err(Errno::EINVAL);
         }
-        Ok(WorkerLease(self.clone()))
+        let closed = Arc::new(AtomicWaker::new());
+        state.workers.insert(queue, closed.clone());
+        Ok(WorkerLease {
+            registry: self.clone(),
+            closed,
+        })
     }
 
     pub(crate) fn listen(
@@ -207,9 +231,20 @@ impl<const PROTOCOL: u8> Drop for PortLease<PROTOCOL> {
     }
 }
 
+impl<const PROTOCOL: u8> WorkerLease<PROTOCOL> {
+    pub(crate) fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.closed.register(cx.waker());
+        if self.registry.is_closed() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
 impl<const PROTOCOL: u8> Drop for WorkerLease<PROTOCOL> {
     fn drop(&mut self) {
-        self.0.close();
+        self.registry.close();
     }
 }
 
@@ -217,6 +252,32 @@ impl<const PROTOCOL: u8> Drop for WorkerLease<PROTOCOL> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+    use std::task::Waker;
+
+    #[test]
+    fn losing_a_worker_wakes_existing_and_late_subscribers() {
+        struct Counter(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let ports = TcpPortRegistry::new(0, Ipv4Address::new(192, 0, 2, 1), 3).unwrap();
+        let owner = ports.attach(0, 0).unwrap();
+        let peer = ports.attach(0, 1).unwrap();
+        let late = ports.attach(0, 2).unwrap();
+        let counter = Arc::new(Counter(0.into()));
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(peer.poll_closed(&mut cx).is_pending());
+        drop(owner);
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        ports.close();
+        assert!(peer.poll_closed(&mut cx).is_ready());
+        assert!(late.poll_closed(&mut cx).is_ready());
+        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn udp_reservations_exclude_services_but_not_tcp_and_release_immediately() {

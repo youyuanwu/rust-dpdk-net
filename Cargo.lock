@@ -576,6 +576,7 @@ name = "dpdk-net"
 version = "0.2.0"
 dependencies = [
  "arrayvec",
+ "atomic-waker",
  "dpdk-net-sys",
  "futures-core",
  "futures-io",

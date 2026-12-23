@@ -66,6 +66,15 @@ through a real RSS-capable PMD.
 RSS configuration callbacks. It exposes software FIFOs through the Ethernet API.
 Sending to a particular TX ring does not simulate NIC receive-side hashing.
 
+The [ring fixture](../../dpdk-net-test/src/ring.rs) can simulate one-shot RX
+interrupts independently of steering. Call `RingPort::enable_rx_interrupts()`
+before sharing the port and give each worker its queue's `RingInterrupt`.
+Only the first successful `port.rx[queue].enqueue(packet)` after `arm()`
+signals that queue's nonblocking eventfd. The worker must recheck RX after
+arming and call `finish()` on every wake to mask and drain the eventfd.
+Dropping the handles detaches the signals. TX, failed enqueues and writes
+that bypass the Rust wrapper do not signal. The PMD itself has no RX vectors.
+
 Consequently, a passing ring-backed test must not be reported as proof that
 hardware RSS or the production RSS configuration path works.
 

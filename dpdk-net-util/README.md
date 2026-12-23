@@ -33,6 +33,35 @@ fn run() {
 }
 ```
 
+### RX polling modes
+
+`DpdkApp` defaults to `PollMode::Busy`. On Linux, opt into experimental
+interrupt-assisted waiting with `PollMode::Interrupt` (first idle turn) or
+`PollMode::Adaptive` (after consecutive idle turns):
+
+```rust
+use dpdk_net_util::{DpdkApp, PollMode};
+use std::num::NonZeroU32;
+
+let app = DpdkApp::new().poll_mode(PollMode::Adaptive {
+    idle_poll_threshold: NonZeroU32::new(64).unwrap(),
+});
+```
+
+The threshold is illustrative, not a tuned default. Waiting modes enable
+Tokio I/O and timers and require independent RX interrupt vectors on every
+queue. Both schedule a safety recheck after 10 ms if nothing else wakes the
+worker, since an empty RX burst can hide queued packets.
+Only virtio, mlx5 and MANA are recognized; hardware qualification is
+pending. Unsupported setups fail startup. Applications must await work rather
+than repeatedly yielding to let workers sleep. See the
+[design and validation plan](../docs/Design/AdaptivePolling.md).
+
+Outside `DpdkApp`, use `dpdk_net_util::TokioRuntime` with the core
+`dpdk_net::runtime::NetworkPoller` inside an I/O- and time-enabled Tokio
+runtime. The [adapter](src/tokio.rs) owns a duplicate of the queue's readiness
+descriptor and never spawns a background task.
+
 ### HTTP client
 
 Run this HTTP request inside a Tokio `LocalSet` with a polling, single-queue

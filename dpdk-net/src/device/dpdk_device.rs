@@ -6,6 +6,7 @@ use smoltcp::wire::{
     TcpPacket, UdpPacket,
 };
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use crate::api::rte::eth::EthDev;
 use crate::api::rte::mbuf::Mbuf;
@@ -69,7 +70,6 @@ impl phy::RxToken for DpdkRxToken {
 pub struct DpdkDevice {
     rxq: RxQueue,
     txq: TxQueue,
-    mempool: Arc<MemPool>,
     rx_batch: ArrayVec<Mbuf, 64>,
     tx_batch: ArrayVec<Mbuf, 256>,
     mtu: usize,
@@ -78,6 +78,8 @@ pub struct DpdkDevice {
     arp_fanout: Option<ArpFanout>,
     fragments: Option<FragmentIngress>,
     next_ingress: IngressSource,
+    // Rust drops fields in declaration order. All mbufs must go before their pool.
+    mempool: Arc<MemPool>,
 }
 
 impl DpdkDevice {
@@ -263,6 +265,32 @@ impl DpdkDevice {
 
     pub(crate) fn has_pending_tx(&self) -> bool {
         !self.tx_batch.is_empty()
+    }
+
+    pub(crate) fn poll_inboxes(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(arp) = &self.arp_fanout
+            && arp.poll_ready(cx).is_ready()
+        {
+            return Poll::Ready(());
+        }
+        self.fragments
+            .as_ref()
+            .map_or(Poll::Pending, |ingress| ingress.dispatch.poll_ready(cx))
+    }
+
+    /// A turn can consume an incomplete fragment without delivering a frame
+    /// to smoltcp. Count that progress once, and keep retrying buffered TX
+    /// because RX interrupts do not signal free TX descriptors.
+    pub(crate) fn needs_poll(&mut self) -> bool {
+        let consumed_fragment = self
+            .fragments
+            .as_mut()
+            .is_some_and(|ingress| std::mem::take(&mut ingress.consumed));
+        consumed_fragment || !self.rx_batch.is_empty() || self.has_pending_tx()
+    }
+
+    pub(crate) fn expiry_delay(&self, now: Instant) -> Option<std::time::Duration> {
+        self.fragments.as_ref()?.expiry_delay(now)
     }
 
     pub(crate) fn discard_pending_packets(&mut self) {

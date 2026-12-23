@@ -241,6 +241,12 @@ impl Ipv4Reassembler {
         self.entries.len()
     }
 
+    pub(crate) fn next_expiry_ms(&self) -> Option<u64> {
+        // expire() uses a strict greater-than comparison.
+        let first = self.entries.iter().map(|entry| entry.started_ms).min()?;
+        Some((first + self.config.timeout_ms).saturating_add(1))
+    }
+
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }

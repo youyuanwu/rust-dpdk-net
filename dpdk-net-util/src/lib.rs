@@ -65,8 +65,9 @@ pub mod context;
 pub mod error;
 pub mod executor;
 pub mod pool;
+mod tokio;
 
-pub use app::DpdkApp;
+pub use app::{DpdkApp, PollMode};
 pub use bridge::{BridgeError, BridgeTcpListener, BridgeTcpStream, BridgeWorkers, DpdkBridge};
 pub use client::{ClientConfig, DpdkHttpClient};
 pub use connect::{http1_connect, http2_connect};
@@ -75,3 +76,4 @@ pub use context::WorkerContext;
 pub use error::Error;
 pub use executor::LocalExecutor;
 pub use pool::ConnectionPool;
+pub use tokio::{TokioFdNotifier, TokioRuntime};

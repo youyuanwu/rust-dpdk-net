@@ -90,6 +90,7 @@ The main library providing safe Rust abstractions over DPDK and smoltcp integrat
 |------|---------|
 | [eal.rs](../dpdk-net/src/api/rte/eal.rs) | EAL initialization builder (`EalBuilder`) with options like `--vdev`, `--no-huge`, `--allow` |
 | [eth.rs](../dpdk-net/src/api/rte/eth.rs) | Ethernet device configuration (`EthDevBuilder`, `EthConf`), RSS setup, queue configuration |
+| [interrupt.rs](../dpdk-net/src/api/rte/interrupt.rs) | `RxSource` and `RxInterrupt` - Queue notification contract and native interrupt registration |
 | [pktmbuf.rs](../dpdk-net/src/api/rte/pktmbuf.rs) | Memory pool management (`MemPool`, `MemPoolConfig`) |
 | [mbuf.rs](../dpdk-net/src/api/rte/mbuf.rs) | Packet buffer wrapper (`Mbuf`) with RAII and safe data access |
 | [queue.rs](../dpdk-net/src/api/rte/queue.rs) | RX/TX queue handles (`RxQueue`, `TxQueue`) with burst operations |
@@ -101,7 +102,10 @@ The main library providing safe Rust abstractions over DPDK and smoltcp integrat
 |------|---------|
 | [dpdk_device.rs](../dpdk-net/src/tcp/dpdk_device.rs) | `DpdkDevice` - smoltcp `Device` trait implementation |
 | [arp.rs](../dpdk-net/src/device/arp.rs) | `ArpFanout` - Bounded actual-reply distribution from queue zero |
-| [async_net/mod.rs](../dpdk-net/src/tcp/async_net/mod.rs) | `Reactor` - Async polling loop driving smoltcp |
+| [reactor.rs](../dpdk-net/src/runtime/reactor.rs) | `Reactor` - Bounded network processing, readiness and deadlines |
+| [polling.rs](../dpdk-net/src/runtime/polling.rs) | `NetworkPoller` - Own one reactor and coordinate RX arm/recheck and wake deadlines |
+| [notifier.rs](../dpdk-net/src/runtime/notifier.rs) | `Runtime` and `FdNotifier` - Worker-local timer and descriptor readiness contracts |
+| [sockets.rs](../dpdk-net/src/runtime/sockets.rs) | `ReactorHandle` - Socket ownership and cleanup |
 | [async_net/socket.rs](../dpdk-net/src/tcp/async_net/socket.rs) | `TcpStream`, `TcpListener` - Async TCP sockets with `futures_io::AsyncRead`/`AsyncWrite` |
 
 ### 3. `dpdk-net-util` - Application Framework & HTTP Client
@@ -110,7 +114,12 @@ Shared utilities: `DpdkApp` (lcore-based application runner), `WorkerContext`, H
 
 | File | Purpose |
 |------|---------|---|
-| [app.rs](../dpdk-net-util/src/app.rs) | `DpdkApp` - Builder and multi-lcore runner |
+| [app.rs](../dpdk-net-util/src/app.rs) | `DpdkApp` - Builder and application entry point |
+| [runner.rs](../dpdk-net-util/src/app/runner.rs) | `AppRunner` - Own the [device and pool](../dpdk-net-util/src/app/device.rs), launch and join lcores |
+| [network.rs](../dpdk-net-util/src/app/network.rs) | Shared network configuration, port registries and per-queue endpoints |
+| [coordination.rs](../dpdk-net-util/src/app/coordination.rs) | Worker barriers, cancellation and failure reporting |
+| [worker.rs](../dpdk-net-util/src/app/worker.rs) | Per-lcore Tokio runtime, local tasks, cancellation and socket cleanup |
+| [tokio.rs](../dpdk-net-util/src/tokio.rs) | `TokioRuntime` and `TokioFdNotifier` - Tokio timer and descriptor readiness adapters |
 | [context.rs](../dpdk-net-util/src/context.rs) | `WorkerContext` - Per-lcore context (reactor, queue_id, etc.) |
 | [client.rs](../dpdk-net-util/src/client.rs) | `DpdkHttpClient` - High-level HTTP client |
 | [connection.rs](../dpdk-net-util/src/connection.rs) | `Connection` - Persistent HTTP/1.1 or HTTP/2 connection |
@@ -169,43 +178,28 @@ pub struct DpdkDevice {
 
 ### Reactor
 
-The async polling loop that drives network I/O. Runtime-agnostic — works with any async executor (tokio, async-std, smol, etc.).
+The reactor is runtime-agnostic. Standalone reactors and `DpdkApp` workers share
+one bounded turn: process up to the ingress batch limit, always run egress,
+flush TX, then reclaim abandoned sockets whose TCP tuples have been released.
+`ReactorHandle::group_closed()` reports closure of either protocol's port registry.
+The standalone loop yields after each turn:
 
 ```rust
 impl Reactor<DpdkDevice> {
     pub async fn run_with_batch_size(self, batch_size: usize, cancel: Rc<Cell<bool>>) {
-        while !cancel.get() {
-            let timestamp = Instant::from(std::time::Instant::now());
-            let mut packets_processed = 0;
-
-            // Process ingress in batches
-            loop {
-                match inner.poll_ingress_single(timestamp) {
-                    PollIngressSingleResult::None => break,
-                    _ => {
-                        packets_processed += 1;
-                        if packets_processed >= batch_size {
-                            // Hit batch limit - break to run egress
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Transmit queued packets (ACKs, responses)
-            inner.poll_egress(timestamp);
-
-            // Cleanup orphaned sockets
-            inner.cleanup_orphaned();
-
-            // Yield to let other async tasks run
+        let handle = self.handle();
+        while !cancel.get() && !handle.group_closed() {
+            let now = Instant::from(std::time::Instant::now());
+            self.inner.borrow_mut().poll_turn(now, batch_size);
             yield_now().await;
         }
     }
 }
 ```
 
-**Why continuous polling?** DPDK is poll-based, not interrupt-driven. Unlike kernel networking where `epoll` waits for interrupts, DPDK requires active polling to check for new packets.
+**Why continuous polling?** The default reactor polls DPDK RX queues continuously
+to avoid wakeup latency. `DpdkApp` can instead use [interrupt-assisted polling](Design/AdaptivePolling.md)
+to wait for RX, application work or protocol deadlines when idle.
 
 ### TcpStream / TcpListener
 

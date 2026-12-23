@@ -1,20 +1,17 @@
 //! Async reactor support for DPDK + smoltcp networking.
 //!
-//! This module provides the reactor pattern implementation that continuously polls
-//! DPDK for packets and processes them through smoltcp. The reactor is runtime-agnostic
-//! and works with any async executor (tokio, async-std, smol, etc.).
+//! The reactor polls DPDK for packets and processes them through smoltcp.
+//! Neither packet processing nor the idle policy requires a specific executor.
 //!
 //! # Architecture
 //!
-//! ## DPDK is Poll-Based
-//!
-//! Unlike interrupt-driven systems (tokio with epoll), DPDK requires continuous
-//! polling - there are no interrupts to notify us when packets arrive.
-//! The `Reactor::run()` method polls DPDK in a loop.
+//! [`Reactor::run`] busy polls. For interrupt-assisted polling, use
+//! [`NetworkPoller`] with a worker-local [`Runtime`] for readiness and timers.
+//! [`PollMode::register_port`] prepares queue registrations before worker launch.
 //!
 //! ## How Wakers Work
 //!
-//! 1. **Reactor polls DPDK + smoltcp** continuously in a background task
+//! 1. **Reactor polls DPDK + smoltcp** in bounded turns
 //! 2. **Socket futures register wakers** with smoltcp when they would block
 //! 3. **smoltcp wakes those wakers** when socket state changes during poll
 //! 4. **The executor schedules those tasks** to run
@@ -48,12 +45,19 @@
 //! }
 //! ```
 
+mod notifier;
+mod polling;
 mod port_allocator;
 mod ports;
 mod reactor;
 mod rss;
+mod sockets;
 
+pub use crate::api::rte::interrupt::RxSource;
+pub use notifier::{FdNotifier, Runtime};
+pub use polling::{NetworkPoller, PollMode, RxRegistration};
 pub(crate) use ports::{TcpPortLease, TcpWorkerLease, UdpPortLease, UdpWorkerLease};
 pub use ports::{TcpPortRegistry, UdpPortRegistry};
-pub use reactor::{Reactor, ReactorHandle, ReactorInner};
+pub use reactor::{Reactor, ReactorInner};
 pub use rss::{TcpRssPolicy, UdpRssPolicy};
+pub use sockets::ReactorHandle;

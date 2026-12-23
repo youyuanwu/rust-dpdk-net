@@ -3,9 +3,9 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use dpdk_net_sys::ffi;
-use rtrb::{Consumer, Producer, RingBuffer};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
@@ -14,6 +14,7 @@ use smoltcp::wire::{
 use crate::api::Errno;
 use crate::api::rte::{mbuf::Mbuf, pktmbuf::MemPool};
 
+use super::inbox::{self, Receiver, Sender, TryRecvError, TrySendError};
 use super::{Ipv4Reassembler, Ipv4ReassemblyConfig, Ipv4ReassemblyError, Ipv4ReassemblyStats};
 
 /// Immutable ordinary Toeplitz IPv4 transport mapping; not NIC qualification.
@@ -114,10 +115,10 @@ impl Drop for CompletedFrame {
 
 enum Endpoint {
     Sender {
-        senders: Vec<Option<Producer<CompletedFrame>>>,
+        senders: Vec<Sender<CompletedFrame>>,
         local: VecDeque<CompletedFrame>,
     },
-    Receiver(Consumer<CompletedFrame>),
+    Receiver(Receiver<CompletedFrame>),
 }
 
 /// One queue's explicit fragment-dispatch endpoint.
@@ -131,7 +132,6 @@ pub struct Ipv4FragmentDispatch {
     used: Arc<AtomicUsize>,
     endpoint: Endpoint,
     stats: Ipv4FragmentStats,
-    producer_disconnected: bool,
 }
 
 impl Ipv4FragmentDispatch {
@@ -148,8 +148,8 @@ impl Ipv4FragmentDispatch {
             .try_reserve_exact(config.inbox_capacity)
             .map_err(|_| Errno::ENOMEM)?;
         for queue in 1..rss.queues {
-            let (sender, receiver) = RingBuffer::new(config.inbox_capacity);
-            senders.push(Some(sender));
+            let (sender, receiver) = inbox::channel(config.inbox_capacity);
+            senders.push(sender);
             endpoints.push(Self {
                 queue,
                 rss: rss.clone(),
@@ -157,7 +157,6 @@ impl Ipv4FragmentDispatch {
                 used: used.clone(),
                 endpoint: Endpoint::Receiver(receiver),
                 stats: Ipv4FragmentStats::default(),
-                producer_disconnected: false,
             });
         }
         endpoints.insert(
@@ -169,7 +168,6 @@ impl Ipv4FragmentDispatch {
                 used,
                 endpoint: Endpoint::Sender { senders, local },
                 stats: Ipv4FragmentStats::default(),
-                producer_disconnected: false,
             },
         );
         Ok(endpoints)
@@ -197,7 +195,7 @@ impl Ipv4FragmentDispatch {
             Self::report(&mut self.stats.overflow, self.queue, "local inbox full");
             return;
         }
-        if queue != 0 && senders[usize::from(queue - 1)].is_none() {
+        if queue != 0 && senders[usize::from(queue - 1)].is_disconnected() {
             Self::report(
                 &mut self.stats.disconnected_drops,
                 queue,
@@ -228,25 +226,27 @@ impl Ipv4FragmentDispatch {
         if queue == 0 {
             local.push_back(frame);
             self.stats.local += 1;
-        } else if senders[usize::from(queue - 1)]
-            .as_mut()
-            .expect("Disconnected sender was rejected before reserving bytes")
-            .push(frame)
-            .is_err()
-        {
-            Self::report(&mut self.stats.overflow, queue, "recipient inbox full");
         } else {
-            self.stats.forwarded += 1;
+            match senders[usize::from(queue - 1)].try_send(frame) {
+                Ok(()) => self.stats.forwarded += 1,
+                Err(TrySendError::Full(_)) => {
+                    Self::report(&mut self.stats.overflow, queue, "recipient inbox full");
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    Self::report(
+                        &mut self.stats.disconnected_drops,
+                        queue,
+                        "recipient disconnected",
+                    );
+                }
+            }
         }
     }
 
     fn reap_disconnected(&mut self) {
         if let Endpoint::Sender { senders, .. } = &mut self.endpoint {
             for (index, sender) in senders.iter_mut().enumerate() {
-                if sender.as_ref().is_some_and(Producer::is_abandoned) {
-                    // Dropping the last endpoint also frees queued frames and
-                    // refunds their global byte permits.
-                    sender.take();
+                if sender.reap_disconnected() {
                     Self::report(
                         &mut self.stats.disconnected,
                         index as u16 + 1,
@@ -257,20 +257,26 @@ impl Ipv4FragmentDispatch {
         }
     }
 
+    pub(super) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
+        match &self.endpoint {
+            Endpoint::Sender { local, .. } if !local.is_empty() => Poll::Ready(()),
+            Endpoint::Sender { .. } => Poll::Pending,
+            Endpoint::Receiver(inbox) => inbox.poll_ready(cx),
+        }
+    }
+
     pub(crate) fn receive(&mut self) -> Option<CompletedFrame> {
         let frame = match &mut self.endpoint {
             Endpoint::Sender { local, .. } => local.pop_front(),
-            Endpoint::Receiver(receiver) => match receiver.pop() {
+            Endpoint::Receiver(receiver) => match receiver.try_recv() {
                 Ok(frame) => Some(frame),
-                Err(_) => {
-                    if receiver.is_abandoned() && !self.producer_disconnected {
-                        self.producer_disconnected = true;
-                        Self::report(
-                            &mut self.stats.disconnected,
-                            self.queue,
-                            "reassembly producer disconnected",
-                        );
-                    }
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Self::report(
+                        &mut self.stats.disconnected,
+                        self.queue,
+                        "reassembly producer disconnected",
+                    );
                     None
                 }
             },
@@ -306,6 +312,7 @@ pub(crate) fn is_fragment(bytes: &[u8]) -> bool {
 pub(crate) struct FragmentIngress {
     pub(crate) dispatch: Ipv4FragmentDispatch,
     assembler: Option<Ipv4Reassembler>,
+    pub(crate) consumed: bool,
 }
 
 impl FragmentIngress {
@@ -328,6 +335,7 @@ impl FragmentIngress {
         Ok(Self {
             dispatch,
             assembler,
+            consumed: false,
         })
     }
 
@@ -337,6 +345,12 @@ impl FragmentIngress {
 
     pub(crate) fn queues(&self) -> u16 {
         self.dispatch.rss.queues
+    }
+
+    pub(crate) fn expiry_delay(&self, now: Instant) -> Option<std::time::Duration> {
+        let expiry = self.assembler.as_ref()?.next_expiry_ms()?;
+        let now = u64::try_from(now.total_millis()).expect("Negative reactor timestamp");
+        Some(std::time::Duration::from_millis(expiry.saturating_sub(now)))
     }
 
     pub(crate) fn maintain(&mut self, timestamp: Instant) {
@@ -352,6 +366,7 @@ impl FragmentIngress {
     }
 
     pub(crate) fn push(&mut self, packet: Mbuf, timestamp: Instant) {
+        self.consumed = true;
         let Some(assembler) = &mut self.assembler else {
             Ipv4FragmentDispatch::report(
                 &mut self.dispatch.stats.placement_errors,
@@ -459,12 +474,16 @@ mod tests {
         let mut two = endpoints.pop().unwrap();
         let mut one = endpoints.pop().unwrap();
         let mut zero = endpoints.pop().unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
         zero.dispatch(frame(50009));
+        assert!(one.poll_ready(&mut cx).is_ready());
+        assert!(two.poll_ready(&mut cx).is_pending());
         zero.dispatch(frame(50009));
         assert_eq!(zero.stats().overflow, 1);
         zero.dispatch(frame(50008));
         zero.dispatch(frame(50000));
         assert!(one.receive().is_some());
+        assert!(one.poll_ready(&mut cx).is_pending());
         assert!(one.receive().is_none());
         assert!(two.receive().is_some());
         assert!(zero.receive().is_some());
