@@ -81,7 +81,7 @@ This enables building network applications (HTTP servers, proxies, etc.) that by
 - [Local HTTP](http-local/README.md) - Transport-neutral `!Send` HTTP clients and servers
 - [Architecture](docs/Architecture.md) - Crate structure and implementation details
 - [Design](docs/Design/) - Design docs for DpdkApp, Axum, Tonic, HTTP Client
-- [Benchmarks](docs/Bench/Benchmark.md) - Performance comparison with tokio on Azure
+- [Benchmarks](docs/Bench/Benchmark.md) - Local DPDK ring vs. Tokio loopback and Azure performance comparisons
 - [Limitations](docs/Limitations.md) - Known limitations and constraints
 
 ## Requirements

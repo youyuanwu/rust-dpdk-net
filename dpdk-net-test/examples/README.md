@@ -2,6 +2,9 @@
 
 This example demonstrates a TCP echo server running on DPDK with smoltcp.
 
+For a local benchmark without a physical NIC or root, see
+[ring_bench](../../docs/Bench/Local/README.md).
+
 ## Multi-queue client qualification
 
 `tcp_rss_client` exercises eight outbound clients against an isolated Linux
