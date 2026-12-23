@@ -23,9 +23,14 @@ httparse.workspace = true
 kimojio.workspace = true
 
 [build-dependencies]
+bindgen.workspace = true
+cc.workspace = true
+pkgconf.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+dpdk-net = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 tonic-prost.workspace = true
 tonic.workspace = true

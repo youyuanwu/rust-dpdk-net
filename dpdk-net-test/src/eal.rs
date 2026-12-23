@@ -31,6 +31,8 @@ pub fn init_eal(name: &str, lcore_count: u16) -> dpdk_net::Result<Eal> {
         .map(|(index, cpu)| format!("{}@{cpu}", 2 * index + 1))
         .collect::<Vec<_>>()
         .join(",");
+    // The vdev driver list must be populated before EAL starts probing devices.
+    unsafe { crate::mock::register() };
     Ok(EalBuilder::new()
         .no_huge()
         .no_pci()

@@ -357,9 +357,9 @@ handshakes or outstanding fragment assemblies.
 
 ### Ring-Test Startup Seam
 
-`net_ring` cannot satisfy the production RSS readback and placement-qualification
-requirements. Do not enable fragment mode on it by suppressing those checks,
-advertising fake capabilities, or adding a public steering override.
+The `net_mock` test PMD supports native RSS readback and sends fragments to
+queue zero, but cannot prove placement on a production device. Do not enable
+production fragment mode by suppressing qualification checks.
 
 Separate port qualification from a crate-private prepared-worker runner in the
 application module:
@@ -372,8 +372,8 @@ DpdkApp::run
   -> shared prepared-worker runner
 
 Crate-local test harness
-  -> configure real ring-backed port and software fabric
-  -> validate explicit test-owned steering description
+  -> configure net_mock through ethdev
+  -> read the mock's effective key and RETA for completed-frame dispatch
   -> test-only preparation helper
   -> shared prepared-worker runner
 ```

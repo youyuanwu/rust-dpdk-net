@@ -5,7 +5,7 @@ use super::runner::SharedState;
 use crate::{TokioRuntime, WorkerContext};
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::device::{ArpFanout, Ipv4FragmentDispatch};
-use dpdk_net::runtime::{NetworkPoller, ReactorHandle, RxRegistration, RxSource};
+use dpdk_net::runtime::{NetworkPoller, ReactorHandle, RxRegistration};
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
@@ -15,15 +15,15 @@ use tracing::debug;
 
 /// Only these resources move to the lcore. Its Tokio runtime, reactor and
 /// application tasks are constructed locally and never cross threads.
-pub(super) struct WorkerResources<S> {
+pub(super) struct WorkerResources {
     pub(super) lcore: Lcore,
     pub(super) queue: u16,
     pub(super) arp: Option<ArpFanout>,
     pub(super) fragments: Option<Ipv4FragmentDispatch>,
-    pub(super) interrupt: Option<RxRegistration<S>>,
+    pub(super) interrupt: Option<RxRegistration>,
 }
 
-struct CancelOnEarlyExit<'a>(&'a SharedState);
+pub(super) struct CancelOnEarlyExit<'a>(pub(super) &'a SharedState);
 
 impl Drop for CancelOnEarlyExit<'_> {
     fn drop(&mut self) {
@@ -33,7 +33,7 @@ impl Drop for CancelOnEarlyExit<'_> {
     }
 }
 
-impl<S: RxSource> WorkerResources<S> {
+impl WorkerResources {
     pub(super) fn run<Fut>(
         self,
         shared: &SharedState,
@@ -108,12 +108,12 @@ impl<S: RxSource> WorkerResources<S> {
 
 /// One scheduling loop for all polling modes. The reactor outlives the
 /// application tasks so it can still transmit resets and finish TCP closes.
-struct WorkerRuntime<'a, S> {
-    network: NetworkPoller<TokioRuntime, S>,
+struct WorkerRuntime<'a> {
+    network: NetworkPoller<TokioRuntime>,
     coordination: &'a Coordination,
 }
 
-impl<S: RxSource> WorkerRuntime<'_, S> {
+impl WorkerRuntime<'_> {
     async fn run<Fut>(
         mut self,
         ctx: WorkerContext,

@@ -9,7 +9,7 @@ use dpdk_net_sys::ffi;
 use dpdk_net_test::eal::init_eal;
 use dpdk_net_test::ring::{Packet, RingPort};
 use dpdk_net_test::watchdog::Watchdog;
-use dpdk_net_util::{DpdkApp, WorkerContext};
+use dpdk_net_util::{DpdkApp, PollMode, WorkerContext};
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as NetworkInstant;
@@ -19,7 +19,7 @@ use smoltcp::wire::{
 };
 use std::collections::HashSet;
 use std::future::{Future, poll_fn};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::num::NonZeroU32;
 use std::sync::{Arc, mpsc};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -304,15 +304,52 @@ async fn bounded<F: Future>(future: F, operation: &str) -> dpdk_net::Result<F::O
         if Instant::now() >= deadline {
             return Poll::Ready(Err(format!("Worker timed out during {operation}").into()));
         }
-        match future.as_mut().poll(cx) {
-            Poll::Ready(value) => Poll::Ready(Ok(value)),
-            Poll::Pending => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }
+        // Let the worker's network and timer wakes drive pending socket operations.
+        future.as_mut().poll(cx).map(Ok)
     })
     .await
+}
+
+// With no peer traffic or socket work yet, only RX can wake this parked worker.
+// A running blocking task inhibits Tokio's automatic advance to the safety timer.
+async fn check_rx_wake(
+    server: Arc<RingPort>,
+    pool: Arc<MemPool>,
+    queue: u16,
+) -> dpdk_net::Result<()> {
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let result = tokio::task::spawn_blocking(move || -> dpdk_net::Result<()> {
+        let ring = &server.rx[usize::from(queue)];
+        let packet = Packet::new(&pool, &[0; 60])?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        // Every lcore runs its own current-thread runtime (worker index zero).
+        while metrics.worker_park_unpark_count(0).is_multiple_of(2) {
+            if Instant::now() >= deadline {
+                return Err(format!("Queue {queue} did not park").into());
+            }
+            std::thread::yield_now();
+        }
+        ring.enqueue(packet)
+            .map_err(|_| "RX wake probe ring full")?;
+        while !ring.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(format!("RX did not wake parked queue {queue}").into());
+            }
+            std::thread::yield_now();
+        }
+        Ok(())
+    })
+    .await;
+    let elapsed = start.elapsed();
+    tokio::time::resume();
+    result??;
+    assert!(
+        elapsed.is_zero(),
+        "Timer masked a missed RX wake on queue {queue}"
+    );
+    Ok(())
 }
 
 async fn serve_worker(
@@ -362,7 +399,6 @@ struct Peer {
     sockets: SocketSet<'static>,
     server: Arc<RingPort>,
     port: Arc<RingPort>,
-    pool: Arc<MemPool>,
     rss: SoftwareRss,
     events: mpsc::Receiver<Event>,
     report: Report,
@@ -379,7 +415,7 @@ impl Peer {
         let mut device = DpdkDevice::new(
             RxQueue::new(port.dev.port_id(), 0),
             TxQueue::new(port.dev.port_id(), 0),
-            pool.clone(),
+            pool,
             1500,
             2048,
         );
@@ -399,7 +435,6 @@ impl Peer {
             sockets: SocketSet::new(vec![]),
             server,
             port,
-            pool,
             rss: SoftwareRss::new((0..128).map(|index| index % queues).collect(), queues)?,
             events,
             report: Report::new(queues),
@@ -425,14 +460,15 @@ impl Peer {
                     self.report.arp_replies += 1;
                 }
             }
-            self.server.rx[usize::from(queue)]
-                .enqueue(packet)
+            let actual = self
+                .server
+                .inject(packet)
                 .map_err(|_| format!("Server RX ring {queue} is full"))?;
+            assert_eq!(actual, queue, "PMD and reference RSS disagree");
         }
         for (queue, ring) in self.server.tx.iter().enumerate() {
-            // Workers cannot return until this controller finishes; their app pool is alive.
-            while let Some(bytes) = unsafe { ring.dequeue_bytes() } {
-                match parse_frame(&bytes)? {
+            while let Some(packet) = ring.dequeue() {
+                match parse_frame(packet.mbuf.data())? {
                     Frame::Arp { reply: false } => self.report.arp_requests[queue] += 1,
                     Frame::Arp { reply: true } => {}
                     Frame::Tcp {
@@ -453,7 +489,7 @@ impl Peer {
                     }
                 }
                 self.port.rx[0]
-                    .enqueue(Packet::new(&self.pool, &bytes)?)
+                    .enqueue(packet)
                     .map_err(|_| "Peer RX ring is full")?;
             }
         }
@@ -586,21 +622,34 @@ fn queue_count() -> dpdk_net::Result<u16> {
 
 #[test]
 fn multiqueue_app_tcp_echo() -> dpdk_net::Result<()> {
-    let _watchdog = Watchdog::new(Duration::from_secs(20))?;
+    let _watchdog = Watchdog::new(Duration::from_secs(60))?;
     let queues = queue_count()?;
-    println!("Running application TCP/ARP coverage with {queues} queues");
     let name = format!("appmq_{}", std::process::id());
     let _eal = init_eal(&name, queues)?;
+    for mode in [
+        PollMode::Busy,
+        PollMode::Interrupt,
+        PollMode::Adaptive {
+            idle_poll_threshold: NonZeroU32::new(3).unwrap(),
+        },
+    ] {
+        println!("Running application TCP/ARP coverage with {queues} queues in {mode:?}");
+        run_tcp_echo(&name, queues, mode)?;
+    }
+    Ok(())
+}
+
+fn run_tcp_echo(name: &str, queues: u16, mode: PollMode) -> dpdk_net::Result<()> {
     let ports_before = EthDev::count_avail();
     let pool = Arc::new(MemPool::create(
-        name.as_str(),
+        name,
         &MemPoolConfig::new()
             .num_mbufs(2047)
             .cache_size(0)
             .data_room_size(2176),
     )?);
     let available = pool.avail_count();
-    let server = Arc::new(RingPort::new(&name, queues, 256, &pool, None)?);
+    let server = Arc::new(RingPort::new(name, queues, 256, &pool, None)?);
     let mut peer_port = RingPort::new(
         &format!("peer_{}", std::process::id()),
         1,
@@ -610,47 +659,67 @@ fn multiqueue_app_tcp_echo() -> dpdk_net::Result<()> {
     )?;
     peer_port.start(&pool)?;
     let peer_port = Arc::new(peer_port);
-    let finished = Arc::new(AtomicBool::new(false));
+    let (finish, finished) = tokio::sync::watch::channel(());
     let (events, receiver) = mpsc::channel();
     let report = std::thread::scope(|scope| -> dpdk_net::Result<Report> {
         let controller = {
             let server = server.clone();
             let port = peer_port.clone();
             let pool = pool.clone();
-            let finished = finished.clone();
             std::thread::Builder::new()
                 .name("rss-peer".into())
                 .spawn_scoped(scope, move || {
                     let result =
                         Peer::new(server, port, pool, receiver, queues).and_then(Peer::run);
                     let report = result.unwrap_or_else(|error| fail_native_test(error));
-                    finished.store(true, Ordering::Release);
+                    finish
+                        .send(())
+                        .unwrap_or_else(|error| fail_native_test(error));
                     report
                 })?
         };
-        DpdkApp::new()
+        let app = DpdkApp::new()
             .eth_dev(server.dev.port_id())
+            .poll_mode(mode)
             .ip(SERVER_IP)
             .gateway(PEER_IP)
             .mbufs_per_queue(1024)
-            .descriptors(128, 128)
-            .run(move |ctx| {
-                let events = events.clone();
-                let finished = finished.clone();
-                async move {
-                    serve_worker(ctx, &events, queues)
+            .descriptors(128, 128);
+        let server = server.clone();
+        let pool = pool.clone();
+        app.run(move |ctx| {
+            let server = server.clone();
+            let pool = pool.clone();
+            let events = events.clone();
+            let mut finished = finished.clone();
+            async move {
+                if mode != PollMode::Busy {
+                    check_rx_wake(server, pool, ctx.queue_id)
                         .await
                         .unwrap_or_else(|error| fail_native_test(error));
-                    while !finished.load(Ordering::Acquire) {
-                        tokio::task::yield_now().await;
-                    }
                 }
-            });
+                serve_worker(ctx, &events, queues)
+                    .await
+                    .unwrap_or_else(|error| fail_native_test(error));
+                finished
+                    .changed()
+                    .await
+                    .unwrap_or_else(|error| fail_native_test(error));
+            }
+        });
         controller
             .join()
             .map_err(|_| "Peer controller panicked".into())
     })?;
     report.validate()?;
+    for (queue, ring) in server.rx.iter().enumerate() {
+        let count = ring.rx_interrupt_count();
+        assert_eq!(
+            count > 0,
+            mode != PollMode::Busy,
+            "{mode:?}: queue {queue} signaled {count} times"
+        );
+    }
     let mut server =
         Arc::try_unwrap(server).unwrap_or_else(|_| panic!("Server ring handles escaped"));
     let mut peer_port =

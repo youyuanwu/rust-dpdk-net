@@ -7,7 +7,7 @@ use std::task::Poll;
 
 const SERVICE: u16 = 9000;
 const ROUTED: Ipv4Address = Ipv4Address::new(10, 78, 0, 2);
-const RETA: [u16; 8] = [1, 1, 0, 1, 0, 0, 0, 1];
+const RETA: [u16; 2] = [0, 1];
 const ROUNDS: usize = (1024 * 1024usize).div_ceil(MAX_UDP_DATAGRAM_SIZE);
 
 fn reply_queue(remote: Ipv4Address, port: u16) -> u16 {
@@ -51,11 +51,13 @@ impl Fabric {
                 let ip = Ipv4Packet::new_checked(ethernet.payload())?;
                 let udp = UdpPacket::new_checked(ip.payload())?;
                 assert_eq!(ip.dst_addr(), SERVER);
-                reply_queue(ip.src_addr(), udp.dst_port()) as usize
+                reply_queue(ip.src_addr(), udp.dst_port())
             };
-            self.client.rx[queue]
-                .enqueue(packet)
+            let actual = self
+                .client
+                .inject(packet)
                 .map_err(|_| "UDP client RX full")?;
+            assert_eq!(actual, queue, "PMD and reference UDP RSS disagree");
         }
         Ok(())
     }
@@ -144,45 +146,28 @@ pub(super) fn clients_follow_udp_reverse_tuples(
             .data_room_size(2176),
     )?);
     let available = pool.avail_count();
-    let mut client = RingPort::new(&name, 2, 256, &pool, Some(&pool))?;
-    client.start(&pool)?;
-    let setup = NetworkSetup {
-        port_id: client.dev.port_id(),
-        pool: pool.clone(),
-        mac: EthernetAddress(client.dev.mac_addr()?.addr_bytes),
-        ip: SERVER,
-        gateway: PEER,
-        lcores: Lcore::all().collect(),
-        interrupts: register_ring(mode, &mut client)?,
-        fragments: None,
-        tcp_rss: None,
-        udp_rss: Some(UdpRssPolicy::for_software_test(
-            client.dev.port_id(),
-            SERVER,
-            &RSS_KEY_40,
-            RETA.to_vec(),
-            2,
-        )?),
-    };
+    let client = RingPort::new(&name, 2, 256, &pool, None)?;
     let mut peer = RingPort::new(&format!("{name}_peer"), 1, 256, &pool, Some(&pool))?;
     peer.start(&pool)?;
     let client = Arc::new(client);
     let peer = Arc::new(peer);
-    let finished = Arc::new(AtomicBool::new(false));
-    let controller = {
-        let fabric = Fabric {
-            client: client.clone(),
-            peer: peer.clone(),
-            ports: Default::default(),
-            bytes: [0; 2],
-            datagrams: [0; 2],
-        };
-        let pool = pool.clone();
-        let finished = finished.clone();
-        std::thread::spawn(move || fabric.run(pool, remote, finished))
+    let fabric = Fabric {
+        client: client.clone(),
+        peer: peer.clone(),
+        ports: Default::default(),
+        bytes: [0; 2],
+        datagrams: [0; 2],
     };
     let registered = Arc::new(AtomicUsize::new(0));
-    let result = run_workers(setup, move |ctx| {
+    let app = DpdkApp::new()
+        .eth_dev(client.dev.port_id())
+        .ip(SERVER)
+        .gateway(PEER)
+        .mbufs_per_queue(1024)
+        .descriptors(128, 128)
+        .udp_client_rss()
+        .poll_mode(mode);
+    let worker = move |ctx: WorkerContext| {
         let registered = registered.clone();
         async move {
             let endpoint = IpEndpoint::new(remote.into(), SERVICE);
@@ -275,10 +260,8 @@ pub(super) fn clients_follow_udp_reverse_tuples(
                 drop(UdpSocket::bind(&ctx.reactor, port, 1, 1, 64).unwrap());
             }
         }
-    });
-    finished.store(true, Ordering::Release);
-    controller.join().map_err(|_| "UDP fabric panicked")??;
-    result?;
+    };
+    with_peer(app, |done| fabric.run(pool.clone(), remote, done), worker)?;
     let mut client = Arc::try_unwrap(client).unwrap_or_else(|_| panic!("UDP client escaped"));
     let mut peer = Arc::try_unwrap(peer).unwrap_or_else(|_| panic!("UDP peer escaped"));
     assert!(

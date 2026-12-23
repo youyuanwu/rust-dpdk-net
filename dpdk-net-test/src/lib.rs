@@ -2,7 +2,8 @@ pub mod app;
 pub mod eal;
 pub mod eth_dev_config;
 pub mod manual;
-pub mod ring;
+pub mod mock;
+pub use mock as ring;
 pub mod udp;
 pub mod watchdog;
 

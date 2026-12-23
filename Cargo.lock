@@ -610,6 +610,8 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "axum",
+ "bindgen",
+ "cc",
  "ctrlc",
  "dpdk-net",
  "dpdk-net-quinn",
@@ -625,6 +627,7 @@ dependencies = [
  "kimojio",
  "nix",
  "openssl",
+ "pkgconf",
  "prost",
  "quinn",
  "rcgen",
