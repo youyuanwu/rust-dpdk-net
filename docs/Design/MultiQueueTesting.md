@@ -74,9 +74,12 @@ Use `port.inject(packet)` for normal RSS delivery. Direct
 `port.rx[queue].enqueue(packet)` bypasses steering for queue-specific tests.
 
 Both paths signal the selected queue's nonblocking eventfd once after arming
-and successful publication. TX and failed enqueues do not signal. DPDK owns
-the epoll registration and drains the eventfd; the PMD owns the vectors and
-descriptors until reconfiguration or close. The same `RxInterrupt` guards
+and successful publication. TX and failed enqueues do not signal. By default
+EAL drains the eventfd and the PMD masks the queue on disable. Use
+`RingPort::new_with_interrupt_mode` with `InterruptMode::Completion` to
+register an external semaphore eventfd instead. Disable then consumes one
+event or returns `-EAGAIN` without disarming the queue. The PMD owns the
+vectors and descriptors until reconfiguration or close. The same `RxInterrupt` guards
 used by hardware must be dropped before teardown. This verifies the production
 configuration path, not hardware behavior.
 
@@ -167,8 +170,8 @@ about every physical NIC. Unexpected or malformed fixture traffic fails the test
 with an explicit diagnostic rather than silently falling back to queue 0.
 
 Tests compare the selected queue to independent reference vectors. The
-`test-utils` feature allows `net_mock` in the RSS and interrupt driver
-policies without enabling arbitrary PMDs in production.
+`test-utils` feature allows `net_mock` in the RSS policy. RX interrupt
+registration does not require a driver-name exception.
 
 ### Native Helpers
 
@@ -194,14 +197,18 @@ configure the matching number of queues normally.
 
 The app configures RSS through ethdev and queries the effective settings for
 strict TCP and UDP clients. Both multiqueue TCP echo and UDP client tests cover
-busy, interrupt and adaptive modes. The TCP echo test runs all three modes under
-one EAL initialization, recreating the ports and pool each time. Every server
+busy, interrupt and adaptive modes. TCP echo runs busy once and both waiting
+modes with each interrupt behavior under one EAL initialization, recreating
+the ports and pool each time. Every server
 queue must signal an RX eventfd in each waiting mode and none in busy mode.
 Before TCP traffic, each waiting worker pauses its clock. A blocking task
 prevents automatic timer advancement, waits for the runtime to park, and
 injects one frame into that worker's queue. The worker must drain it without
 advancing virtual time. A wall-clock deadline fails the test if RX does not
-wake the worker; an eventfd write alone is not proof of a wake.
+wake the worker; an eventfd write alone is not proof of a wake. Before the
+peer starts traffic, the probe also requires exactly one successful PMD
+acknowledgment in completion mode and none in mask mode. An empty disable
+or an eventfd read by EAL does not count as a PMD acknowledgment.
 
 The [mock PMD regression](../../dpdk-net-test/tests/mock_pmd_test.rs) also
 programs a non-round-robin RETA and checks TCP and UDP client admission against
@@ -327,7 +334,7 @@ For ordinary development and CI:
   rings, and a small fixed set of flows.
 - Give connection establishment, exchanges, barriers, and process lifetime
   explicit deadlines. An in-source watchdog exits the integration-test binary
-  after 60 seconds for the three-mode TCP echo test and 20 seconds for the
+  after 90 seconds for the five TCP echo scenarios and 20 seconds for the
   ring transport test if the scenario or its cleanup hangs. Cancel and join the
   watchdog on normal completion or unwinding.
 - Surface controller errors, worker failures, unexpected ring saturation, and

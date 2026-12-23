@@ -10,7 +10,7 @@ use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
 use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
 use dpdk_net_sys::ffi;
 use dpdk_net_test::eal::init_eal;
-use dpdk_net_test::ring::{Packet, RingPort};
+use dpdk_net_test::ring::{InterruptMode, Packet, RingPort};
 use dpdk_net_test::watchdog::Watchdog;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, mpsc};
@@ -61,8 +61,12 @@ fn transfer_packets(port: &RingPort, queue: u16) -> Result<u32, String> {
 }
 
 fn readable(rx: &RxInterrupt) -> bool {
+    fd_readable(rx.as_raw_fd())
+}
+
+fn fd_readable(fd: i32) -> bool {
     let mut fd = nix::libc::pollfd {
-        fd: rx.as_raw_fd(),
+        fd,
         events: nix::libc::POLLIN,
         revents: 0,
     };
@@ -70,8 +74,14 @@ fn readable(rx: &RxInterrupt) -> bool {
     fd.revents & nix::libc::POLLIN != 0
 }
 
-fn rx_interrupts_are_one_shot(port: &RingPort, pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+fn rx_interrupts_are_one_shot(
+    port: &RingPort,
+    pool: &Arc<MemPool>,
+    mode: InterruptMode,
+) -> dpdk_net::Result<()> {
     let mut interrupts = unsafe { RxInterrupt::register_port(&port.dev)? };
+    let queue_fd =
+        |queue| unsafe { ffi::rte_eth_dev_rx_intr_ctl_q_get_fd(port.dev.port_id(), queue) };
     let enqueue = |queue: usize| -> dpdk_net::Result<()> {
         port.rx[queue]
             .enqueue(Packet::new(pool, b"RX")?)
@@ -92,8 +102,15 @@ fn rx_interrupts_are_one_shot(port: &RingPort, pool: &Arc<MemPool>) -> dpdk_net:
     assert!(!readable(&interrupts[1]), "Wrong queue signaled");
     assert!(readable(&interrupts[0]));
     interrupts[1].finish()?;
+    assert_eq!(port.rx[1].rx_completion_ack_count(), 0);
     interrupts[0].finish()?;
-    assert!(!readable(&interrupts[0]), "DPDK did not drain the eventfd");
+    let completion = mode == InterruptMode::Completion;
+    assert_eq!(
+        port.rx[0].rx_completion_ack_count(),
+        usize::from(completion)
+    );
+    assert!(!readable(&interrupts[0]));
+    assert!(!fd_readable(queue_fd(0)), "RX notification left unread");
     assert!(port.rx[0].dequeue().is_some());
     assert!(port.rx[0].dequeue().is_some());
 
@@ -101,10 +118,28 @@ fn rx_interrupts_are_one_shot(port: &RingPort, pool: &Arc<MemPool>) -> dpdk_net:
     enqueue(0)?;
     enqueue(1)?;
     assert!(readable(&interrupts[0]), "Rearm missed a packet");
-    assert!(!readable(&interrupts[1]), "Finish left the queue armed");
+    // Queue 1 woke without RX. A completion can arrive after that empty disable.
+    if completion {
+        assert!(readable(&interrupts[1]));
+        assert_eq!(interrupts[1].arm()?, ArmResult::Retry);
+        assert_eq!(port.rx[1].rx_completion_ack_count(), 1);
+        assert!(!fd_readable(queue_fd(1)), "Late completion left unread");
+    }
+    assert!(!readable(&interrupts[1]));
     interrupts[0].finish()?;
     assert!(port.rx[0].dequeue().is_some());
     assert!(port.rx[1].dequeue().is_some());
+    assert_eq!(interrupts[1].arm()?, ArmResult::Armed);
+    enqueue(1)?;
+    assert!(readable(&interrupts[1]));
+    interrupts[1].finish()?;
+    assert!(port.rx[1].dequeue().is_some());
+    for ring in &port.rx {
+        assert_eq!(
+            ring.rx_completion_ack_count(),
+            if completion { 2 } else { 0 }
+        );
+    }
     Ok(())
 }
 
@@ -218,9 +253,21 @@ fn run_scenario() -> dpdk_net::Result<()> {
     assert_eq!(EthDev::count_avail(), ports_before);
 
     // Reusing the names proves that native device and ring registrations were removed.
+    let mut completion = RingPort::new_with_interrupt_mode(
+        &name,
+        QUEUES,
+        RING_SIZE,
+        &pool,
+        Some(&pool),
+        InterruptMode::Completion,
+    )?;
+    completion.start_with_interrupts(&pool)?;
+    rx_interrupts_are_one_shot(&completion, &pool, InterruptMode::Completion)?;
+    completion.close()?;
+    drop(completion);
     let mut port = RingPort::new(&name, QUEUES, RING_SIZE, &pool, Some(&pool))?;
     port.start_with_interrupts(&pool)?;
-    rx_interrupts_are_one_shot(&port, &pool)?;
+    rx_interrupts_are_one_shot(&port, &pool, InterruptMode::Mask)?;
     let mut interrupts = unsafe { RxInterrupt::register_port(&port.dev)? };
     for sequence in 0..RING_SIZE - 1 {
         port.rx[0]

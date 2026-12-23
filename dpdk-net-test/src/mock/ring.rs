@@ -92,6 +92,11 @@ impl PacketRing {
     pub fn rx_interrupt_count(&self) -> usize {
         self.signal.notifications()
     }
+
+    /// Completions consumed by the PMD, excluding empty reads and EAL dispatch.
+    pub fn rx_completion_ack_count(&self) -> usize {
+        self.signal.acknowledgments()
+    }
 }
 
 impl Drop for PacketRing {

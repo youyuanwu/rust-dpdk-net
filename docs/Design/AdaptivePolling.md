@@ -103,9 +103,8 @@ to amortize driver polls; batching must not starve application tasks.
    rejected first configure must leave an already-running port alone.
 2. After port start and **before launching workers**, the main lcore calls
    [`PollMode::register_port`](../../dpdk-net/src/runtime/polling.rs). Busy
-   mode skips registration. For waiting modes, the core selects the driver
-   policy from the ethdev name (including `mlx5_pci` and `mlx5_auxiliary`)
-   and collects `rte_eth_dev_rx_intr_ctl_q_get_fd()`
+   mode skips registration. For waiting modes, the core does not select a
+   policy by driver name. It collects `rte_eth_dev_rx_intr_ctl_q_get_fd()`
    for every queue. Reject negative or duplicate descriptors before registering
    any queue. Require exclusive use of independent RX vectors. A successful
    registration is not proof of exclusivity: DPDK 25.11.3
@@ -125,15 +124,15 @@ to amortize driver polls; batching must not starve application tasks.
    queue and registers the duplicate with `AsyncFd`. Never read or close the
    PMD-owned descriptor directly. If notifier registration fails, explicitly
    close the RX source and report both errors if cleanup also fails.
-   Verify enable succeeds, then finish the probe with the driver-specific
+   Verify enable succeeds, then finish the probe with the same
    sequence below. Do not require a packet to arrive for startup to succeed.
 
 Start callbacks only after all workers report ready. Race the startup barrier
 against group cancellation: a failed launch means a worker will never arrive.
 On failure, wake and join launched workers, unwind registrations including
 those never transferred, and report the port, queue, operation and cause.
-Reject unknown interrupt semantics, insufficient vectors and `-ENOTSUP`
-explicitly; never silently fall back to `Busy`.
+Reject insufficient vectors and `-ENOTSUP` explicitly; never silently fall
+back to `Busy`. A successful probe does not qualify a PMD's wake behavior.
 
 ### Virtio startup failure limitation
 
@@ -150,32 +149,32 @@ eventfds open after close. Verify MSI-X provisioning before startup. Treat a
 vector setup failure as terminal for that process; correct the configuration
 and restart rather than retrying in place. Do not close PMD-owned fds directly.
 
-### Interrupt handling depends on the driver
+### One acknowledgment sequence for all PMDs
 
-`rte_eth_dev_rx_intr_disable()` does not universally mask the queue. Select
-the policy by qualified PMD and configuration, not by guessing from an errno.
-The initial candidates are:
+Follow the [DPDK l3fwd-power ordering](https://github.com/DPDK/dpdk/blob/v25.11.3/examples/l3fwd-power/main.c#L1059).
+After every successful enable, dispatch the queue's private epoll registration
+once with `rte_epoll_wait(..., timeout = 0)`, then call
+`rte_eth_dev_rx_intr_disable()` once. This includes startup probes, post-arm
+rechecks, timer and software wakes, and cancellation. Even if dispatch fails,
+attempt disable and propagate the failure.
 
-| Policy | What consumes the notification | How to finish a wait or probe |
-| --- | --- | --- |
-| Maskable RX, e.g. virtio with VFIO MSI-X | `rte_epoll_wait()` dispatches the EAL callback that reads the eventfd. | Disable RX to mask the queue, then dispatch pending events. A disable error is fatal. |
-| Completion channel, mlx5 and MANA | EAL leaves `RTE_INTR_HANDLE_EXT` descriptors unread. The PMD's disable call retrieves a completion event. | Dispatch readiness and call disable to acknowledge the event, including on a non-RX exit. Success consumes one event; `-EAGAIN` means no event was available, **not** that the queue was disarmed. Other errors are fatal. |
+EAL reads the eventfd for virtio MSI-X. For external completion channels
+such as mlx5 and MANA, EAL leaves the descriptor unread and the PMD's disable
+callback retrieves one event. Treat `-EAGAIN` **only from disable** as an
+empty notification, not as proof that the queue was disarmed. Propagate other
+errors. Do not loop on successful disable: a maskable PMD can always return zero.
 
-For completion channels, retain the possible outstanding one-shot arm across
-active turns. A timer, software wake or successful recheck can win before
-the completion arrives. Before the next sleep attempt, service any late
-notification and acknowledge queued completions until `-EAGAIN`. Then enable
-for the new wait and recheck work. A stale event racing with enable must
-cause another turn, not be discarded while continuing to sleep. Qualify
-rearming after `-EAGAIN` on each target; do not enable a profile that cannot
-reliably deliver the next wake. Never generalize this errno exception to
-other drivers or operations.
+Before rearming or unregistering a previously polled queue, check once for a
+late epoll event. If one is present, dispatch it and disable once. Return
+`ArmResult::Retry` instead of sleeping on a stale notification. Only clear
+the executor readiness observed before acknowledgment.
 
-Use `rte_epoll_wait(..., timeout = 0)` for dispatch. Drain notifications
-according to the selected policy, then clear Tokio readiness only after a
-nonblocking wait reports no events. For external handles, an empty epoll
-result alone does not prove the completion channel is empty. An event is a
-reason to poll, not evidence that a packet is still queued.
+This assumes nonblocking disable and one-shot notifications. A PMD that
+uses `-EAGAIN` to report a failed mask is indistinguishable from an empty
+completion channel. Multiple completions behind one edge may leave a pending
+event until another wake or the safety poll. Verify notification delivery and
+rearming on the target configuration; driver-independent registration does not
+guarantee support for every PMD.
 
 ## Idle transition
 
@@ -212,7 +211,7 @@ reason to poll, not evidence that a packet is still queued.
    Cap the timer at 10 ms from the recheck timestamp on every driver, including
    when the reactor has no deadline. Earlier protocol or fragment deadlines win.
    On every exit after enable, including work found by the recheck, run the
-   driver's finish sequence, reset the idle count and recheck actual work.
+   finish sequence, reset the idle count and recheck actual work.
    The poller's optional `InterruptWait` retains the source, idle counter,
    armed state, notifier and timer across turns. The notifier must capture
    the observed edge before the drain and
@@ -268,7 +267,7 @@ failure, signal group failure and follow the existing abort path. Report
 cleanup errors as well as the original failure.
 
 Stop starting new waits. On the owning lcore, finish any active wait and
-service outstanding notifications according to the driver policy. Do not
+service a late notification if present. Do not
 wait for a future packet to complete shutdown. Drop the notifier to deregister
 and close the duplicate, remove the DPDK registration with `RTE_INTR_EVENT_DEL`,
 then close the original private epoll fd.
@@ -286,11 +285,10 @@ teardown. Apply the same ordering to cancellation and partial startup.
    The [polling tests](../../dpdk-net/src/runtime/polling/tests.rs) use a
    deterministic runtime for deadline, cancellation and teardown checks.
    The [mock PMD](../../dpdk-net-test/src/mock/interrupt.rs) registers independent
-   eventfds as DPDK virtual-device vectors. Successful armed RX enqueues signal
-   the queue once. The normal `PollMode::register_port` path registers, arms,
-   masks and drains them through ethdev and EAL. The `test-utils` feature admits
-   `net_mock` as a maskable driver; this does not qualify VFIO or completion
-   channels. Keep separate deterministic tests for late completion events.
+   eventfds as either DPDK virtual-device vectors or external completion
+   channels. Successful armed RX enqueues signal the queue once. Both fixtures
+   exercise the same `PollMode::register_port` and ethdev acknowledgment path.
+   Neither qualifies physical hardware.
 2. **Transition tests:** inject work before enable, between enable and recheck,
    and between recheck and wait. Exercise timer wake -> disable returns
    `-EAGAIN` -> late completion during polling -> next idle cycle -> new RX.

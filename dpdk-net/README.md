@@ -40,8 +40,10 @@ When using `RxInterrupt` directly instead, poll again on `ArmResult::Retry`.
 On `Armed`, recheck RX and software work before parking. Bound the wait: a PMD
 can discard a burst and return zero while more packets remain. Call `finish()`
 even when skipping or cancelling the wait, and `close()` before device stop.
-Do not read the PMD's fd directly. The [adaptive polling design](../docs/Design/AdaptivePolling.md)
-describes the driver-specific behavior, including a [virtio startup failure
+Do not read the PMD's fd directly. All PMDs use the same dispatch-then-disable
+sequence. Only disable may return `-EAGAIN` to indicate an empty completion.
+The [adaptive polling design](../docs/Design/AdaptivePolling.md) describes
+the hardware assumptions, including a [virtio startup failure
 limitation](../docs/Design/AdaptivePolling.md#virtio-startup-failure-limitation)
 that can leak eventfds on DPDK 25.11.3. Hardware qualification is pending.
 For automatic idle waiting, use the [application polling modes](../dpdk-net-util/README.md#rx-polling-modes)
