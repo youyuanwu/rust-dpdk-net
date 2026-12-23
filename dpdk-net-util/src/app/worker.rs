@@ -1,33 +1,26 @@
 //! One lcore's current-thread runtime and application/network scheduling loop.
 
-mod polling;
-mod rx_interrupt;
-
 use super::coordination::Coordination;
 use super::runner::SharedState;
-use crate::WorkerContext;
+use crate::{TokioRuntime, WorkerContext};
 use dpdk_net::api::rte::lcore::Lcore;
-use dpdk_net::device::{ArpFanout, DpdkDevice, Ipv4FragmentDispatch};
-use dpdk_net::runtime::{Reactor, ReactorHandle};
-use polling::PollDriver;
-pub use polling::PollMode;
-pub(super) use rx_interrupt::Interrupt;
+use dpdk_net::device::{ArpFanout, Ipv4FragmentDispatch};
+use dpdk_net::runtime::{NetworkPoller, ReactorHandle, RxRegistration, RxSource};
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use tokio::runtime::Builder;
 use tokio::task::{LocalSet, yield_now};
-use tokio::time::Instant;
 use tracing::debug;
 
 /// Only these resources move to the lcore. Its Tokio runtime, reactor and
 /// application tasks are constructed locally and never cross threads.
-pub(super) struct WorkerResources {
+pub(super) struct WorkerResources<S> {
     pub(super) lcore: Lcore,
     pub(super) queue: u16,
     pub(super) arp: Option<ArpFanout>,
     pub(super) fragments: Option<Ipv4FragmentDispatch>,
-    pub(super) interrupt: Option<Interrupt>,
+    pub(super) interrupt: Option<RxRegistration<S>>,
 }
 
 struct CancelOnEarlyExit<'a>(&'a SharedState);
@@ -40,7 +33,7 @@ impl Drop for CancelOnEarlyExit<'_> {
     }
 }
 
-impl WorkerResources {
+impl<S: RxSource> WorkerResources<S> {
     pub(super) fn run<Fut>(
         self,
         shared: &SharedState,
@@ -103,8 +96,7 @@ impl WorkerResources {
         let _cancel = CancelOnEarlyExit(shared);
         runtime.block_on(async {
             let worker = WorkerRuntime {
-                reactor,
-                driver: PollDriver::new(self.interrupt)?,
+                network: NetworkPoller::new(TokioRuntime, reactor, self.interrupt)?,
                 coordination: &shared.coordination,
             };
             worker.run(ctx, server).await
@@ -116,13 +108,12 @@ impl WorkerResources {
 
 /// One scheduling loop for all polling modes. The reactor outlives the
 /// application tasks so it can still transmit resets and finish TCP closes.
-struct WorkerRuntime<'a> {
-    reactor: Reactor<DpdkDevice>,
-    driver: PollDriver,
+struct WorkerRuntime<'a, S> {
+    network: NetworkPoller<TokioRuntime, S>,
     coordination: &'a Coordination,
 }
 
-impl WorkerRuntime<'_> {
+impl<S: RxSource> WorkerRuntime<'_, S> {
     async fn run<Fut>(
         mut self,
         ctx: WorkerContext,
@@ -133,7 +124,7 @@ impl WorkerRuntime<'_> {
     {
         let work = run_application(self.coordination, ctx, server);
         let result = self.drive(work).await;
-        let close = self.driver.close();
+        let close = self.network.close();
         if let (Err(cause), Err(cleanup)) = (&result, &close) {
             return Err(format!("{cause}; {cleanup}").into());
         }
@@ -145,9 +136,9 @@ impl WorkerRuntime<'_> {
         work: impl Future<Output = dpdk_net::Result<()>>,
     ) -> dpdk_net::Result<()> {
         // No application callback may run until every queue has passed its probe.
-        self.driver.probe()?;
+        self.network.probe()?;
         self.coordination.ready().await?;
-        let handle = self.reactor.handle();
+        let handle = self.network.handle();
         let mut cancelled = pin!(self.coordination.cancelled());
         let mut work = pin!(work);
         poll_fn(|cx| self.poll_turn(cx, &handle, work.as_mut(), cancelled.as_mut())).await
@@ -163,7 +154,7 @@ impl WorkerRuntime<'_> {
         cancelled: Pin<&mut impl Future<Output = ()>>,
     ) -> Poll<dpdk_net::Result<()>> {
         // Finish the previous wait even if cancellation is what woke us.
-        self.driver.resume(cx)?;
+        self.network.resume(cx)?;
         if self.coordination.is_cancelled() {
             return Poll::Ready(Err("Cancelled after worker failure".into()));
         }
@@ -174,13 +165,7 @@ impl WorkerRuntime<'_> {
         if let Poll::Ready(result) = work.poll(cx) {
             return Poll::Ready(result);
         }
-        let progress = self.reactor.poll_turn(Instant::now().into_std().into());
-        if self
-            .driver
-            .poll_idle(cx, &mut self.reactor, progress || handle.is_shutdown())?
-            .is_ready()
-            || cancelled.poll(cx).is_ready()
-        {
+        if self.network.poll_network(cx)?.is_ready() || cancelled.poll(cx).is_ready() {
             cx.waker().wake_by_ref();
         }
         Poll::Pending

@@ -11,7 +11,7 @@ mod network;
 mod runner;
 mod worker;
 
-pub use worker::PollMode;
+pub use dpdk_net::runtime::PollMode;
 
 /// Builder for configuring and running a DPDK application.
 ///

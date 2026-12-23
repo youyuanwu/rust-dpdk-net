@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use dpdk_net_sys::ffi;
@@ -41,6 +41,17 @@ pub enum ArmResult {
     Armed,
     /// A late notification was consumed. Poll again instead of sleeping.
     Retry,
+}
+
+/// A queue notification source. Its descriptor is for readiness only;
+/// `finish` consumes notifications even when another wake source wins.
+pub trait RxSource: AsFd {
+    /// Arm the queue, or request a retry if a late event was consumed.
+    fn arm(&mut self) -> Result<ArmResult>;
+    /// Acknowledge one successful arm.
+    fn finish(&mut self) -> Result<()>;
+    /// Release the registration, including any outstanding arm.
+    fn close(self) -> Result<()>;
 }
 
 /// Software registration state, not a hardware mask. A one-shot completion
@@ -127,6 +138,12 @@ struct Registration<O: InterruptOps> {
     state: State,
 }
 
+impl AsFd for RxInterrupt {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.epoll.0.as_fd()
+    }
+}
+
 impl AsRawFd for RxInterrupt {
     fn as_raw_fd(&self) -> RawFd {
         self.0.as_raw_fd()
@@ -176,6 +193,20 @@ impl RxInterrupt {
     /// Finish any pending wait and unregister, reporting teardown errors.
     pub fn close(mut self) -> Result<()> {
         self.0.unregister()
+    }
+}
+
+impl RxSource for RxInterrupt {
+    fn arm(&mut self) -> Result<ArmResult> {
+        RxInterrupt::arm(self)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        RxInterrupt::finish(self)
+    }
+
+    fn close(self) -> Result<()> {
+        RxInterrupt::close(self)
     }
 }
 
@@ -369,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_epoll_dispatches_repeated_external_notifications() -> Result<()> {
+    fn nested_epoll_dispatches_repeated_external_notifications() -> crate::Result<()> {
         use nix::libc;
         use nix::sys::epoll::{EpollEvent, EpollFlags};
         use nix::sys::eventfd::{EfdFlags, EventFd};
@@ -380,7 +411,9 @@ mod tests {
         event.epdata.event = (libc::EPOLLIN | libc::EPOLLET) as u32;
         let inner = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
         let outer = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
-        outer.add(&inner.0, EpollEvent::new(EpollFlags::EPOLLIN, 0))?;
+        // The executor watches a duplicate while DPDK operates on the original.
+        let watched = inner.0.try_clone()?;
+        outer.add(&watched, EpollEvent::new(EpollFlags::EPOLLIN, 0))?;
         let epfd = inner.0.as_raw_fd();
         let fd = notification.as_raw_fd();
         // DPDK retains the event address until DEL. No callback reads this external fd.
@@ -398,7 +431,8 @@ mod tests {
         }
         check_negative_errno(unsafe {
             ffi::rte_epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, &mut event)
-        })
+        })?;
+        Ok(())
     }
 
     #[test]

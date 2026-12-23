@@ -90,6 +90,7 @@ The main library providing safe Rust abstractions over DPDK and smoltcp integrat
 |------|---------|
 | [eal.rs](../dpdk-net/src/api/rte/eal.rs) | EAL initialization builder (`EalBuilder`) with options like `--vdev`, `--no-huge`, `--allow` |
 | [eth.rs](../dpdk-net/src/api/rte/eth.rs) | Ethernet device configuration (`EthDevBuilder`, `EthConf`), RSS setup, queue configuration |
+| [interrupt.rs](../dpdk-net/src/api/rte/interrupt.rs) | `RxSource` and `RxInterrupt` - Queue notification contract and native interrupt registration |
 | [pktmbuf.rs](../dpdk-net/src/api/rte/pktmbuf.rs) | Memory pool management (`MemPool`, `MemPoolConfig`) |
 | [mbuf.rs](../dpdk-net/src/api/rte/mbuf.rs) | Packet buffer wrapper (`Mbuf`) with RAII and safe data access |
 | [queue.rs](../dpdk-net/src/api/rte/queue.rs) | RX/TX queue handles (`RxQueue`, `TxQueue`) with burst operations |
@@ -102,6 +103,8 @@ The main library providing safe Rust abstractions over DPDK and smoltcp integrat
 | [dpdk_device.rs](../dpdk-net/src/tcp/dpdk_device.rs) | `DpdkDevice` - smoltcp `Device` trait implementation |
 | [arp.rs](../dpdk-net/src/device/arp.rs) | `ArpFanout` - Bounded actual-reply distribution from queue zero |
 | [reactor.rs](../dpdk-net/src/runtime/reactor.rs) | `Reactor` - Bounded network processing, readiness and deadlines |
+| [polling.rs](../dpdk-net/src/runtime/polling.rs) | `NetworkPoller` - Own one reactor and coordinate RX arm/recheck and wake deadlines |
+| [notifier.rs](../dpdk-net/src/runtime/notifier.rs) | `Runtime` and `FdNotifier` - Worker-local timer and descriptor readiness contracts |
 | [sockets.rs](../dpdk-net/src/runtime/sockets.rs) | `ReactorHandle` - Socket ownership and cleanup |
 | [async_net/socket.rs](../dpdk-net/src/tcp/async_net/socket.rs) | `TcpStream`, `TcpListener` - Async TCP sockets with `futures_io::AsyncRead`/`AsyncWrite` |
 
@@ -115,7 +118,8 @@ Shared utilities: `DpdkApp` (lcore-based application runner), `WorkerContext`, H
 | [runner.rs](../dpdk-net-util/src/app/runner.rs) | `AppRunner` - Own the [device and pool](../dpdk-net-util/src/app/device.rs), launch and join lcores |
 | [network.rs](../dpdk-net-util/src/app/network.rs) | Shared network configuration, port registries and per-queue endpoints |
 | [coordination.rs](../dpdk-net-util/src/app/coordination.rs) | Worker barriers, cancellation and failure reporting |
-| [worker.rs](../dpdk-net-util/src/app/worker.rs) | Per-lcore Tokio runtime, local tasks, socket cleanup and [polling driver](../dpdk-net-util/src/app/worker/polling.rs) |
+| [worker.rs](../dpdk-net-util/src/app/worker.rs) | Per-lcore Tokio runtime, local tasks, cancellation and socket cleanup |
+| [tokio.rs](../dpdk-net-util/src/tokio.rs) | `TokioRuntime` and `TokioFdNotifier` - Tokio timer and descriptor readiness adapters |
 | [context.rs](../dpdk-net-util/src/context.rs) | `WorkerContext` - Per-lcore context (reactor, queue_id, etc.) |
 | [client.rs](../dpdk-net-util/src/client.rs) | `DpdkHttpClient` - High-level HTTP client |
 | [connection.rs](../dpdk-net-util/src/connection.rs) | `Connection` - Persistent HTTP/1.1 or HTTP/2 connection |

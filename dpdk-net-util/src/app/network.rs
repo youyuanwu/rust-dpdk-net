@@ -1,15 +1,19 @@
 //! Shared network identity, protocol reservations and per-queue endpoints.
 
 use super::device::MBUF_CAPACITY;
-use super::worker::{Interrupt, WorkerResources};
+use super::worker::WorkerResources;
+use crate::TokioRuntime;
 use dpdk_net::api::rte::eth::EthDev;
+use dpdk_net::api::rte::interrupt::RxInterrupt;
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::api::rte::pktmbuf::MemPool;
 use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
 use dpdk_net::device::{
     ArpFanout, DpdkDevice, Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4TcpRss,
 };
-use dpdk_net::runtime::{Reactor, TcpPortRegistry, TcpRssPolicy, UdpPortRegistry, UdpRssPolicy};
+use dpdk_net::runtime::{
+    Reactor, Runtime, RxRegistration, TcpPortRegistry, TcpRssPolicy, UdpPortRegistry, UdpRssPolicy,
+};
 use smoltcp::iface::{Config, Interface};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address};
@@ -48,7 +52,7 @@ impl FragmentSetup {
 
 /// Port-wide inputs before launch. The position in `lcores`, not the
 /// potentially sparse EAL lcore ID, determines each worker's queue ID.
-pub(super) struct NetworkSetup {
+pub(super) struct NetworkSetup<S = RxInterrupt> {
     pub(super) port_id: u16,
     pub(super) pool: Arc<MemPool>,
     pub(super) mac: EthernetAddress,
@@ -58,7 +62,7 @@ pub(super) struct NetworkSetup {
     pub(super) fragments: Option<FragmentSetup>,
     pub(super) tcp_rss: Option<TcpRssPolicy>,
     pub(super) udp_rss: Option<UdpRssPolicy>,
-    pub(super) interrupts: Option<Vec<Interrupt>>,
+    pub(super) interrupts: Option<Vec<RxRegistration<S>>>,
 }
 
 /// Shared network identity, packet pool and port reservations. Each worker
@@ -105,10 +109,10 @@ impl UdpSetup {
     }
 }
 
-impl NetworkSetup {
+impl<S> NetworkSetup<S> {
     /// Validate queue counts and steering before moving any endpoint to a
     /// worker. A short zip here would silently leave a queue without a wakeup.
-    pub(super) fn prepare(self) -> dpdk_net::Result<(SharedNetwork, Vec<WorkerResources>)> {
+    pub(super) fn prepare(self) -> dpdk_net::Result<(SharedNetwork, Vec<WorkerResources<S>>)> {
         let num_queues = self.lcores.len();
         if num_queues == 0 {
             return Err("No prepared application workers".into());
@@ -208,11 +212,7 @@ impl SharedNetwork {
 
         // Use the same monotonic time base as reactor turns and idle deadlines.
         let config = Config::new(self.mac.into());
-        let mut iface = Interface::new(
-            config,
-            &mut device,
-            Instant::from(std::time::Instant::now()),
-        );
+        let mut iface = Interface::new(config, &mut device, Instant::from(TokioRuntime.now()));
 
         iface.update_ip_addrs(|ip_addrs| {
             ip_addrs

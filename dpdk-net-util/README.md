@@ -57,6 +57,11 @@ pending. Unsupported setups fail startup. Applications must await work rather
 than repeatedly yielding to let workers sleep. See the
 [design and validation plan](../docs/Design/AdaptivePolling.md).
 
+Outside `DpdkApp`, use `dpdk_net_util::TokioRuntime` with the core
+`dpdk_net::runtime::NetworkPoller` inside an I/O- and time-enabled Tokio
+runtime. The [adapter](src/tokio.rs) owns a duplicate of the queue's readiness
+descriptor and never spawns a background task.
+
 ### HTTP client
 
 Run this HTTP request inside a Tokio `LocalSet` with a polling, single-queue

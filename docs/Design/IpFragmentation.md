@@ -302,10 +302,11 @@ independent per-worker progress or a loss-free guarantee: the hardware RX ring
 can eventually overflow. Existing fragment admission and completion-inbox limits
 still apply.
 
-Application interface initialization and reactor polling use
-`smoltcp::time::Instant::from(std::time::Instant::now())`, not smoltcp's wall-clock
-`Instant::now()`. Direct callers must use the same monotonic clock domain for
-initialization and subsequent polling. System-clock changes must not alter
+Application interface initialization and reactor polling convert the
+executor's monotonic `Runtime::now()` into a smoltcp timestamp, rather than
+using smoltcp's wall-clock `Instant::now()`. Standalone `Reactor::run` uses
+`std::time::Instant::now()`. Direct callers must use the same monotonic clock
+domain for initialization and polling. System-clock changes must not alter
 assembly retention deadlines.
 
 The enabled mode must have finite limits for:

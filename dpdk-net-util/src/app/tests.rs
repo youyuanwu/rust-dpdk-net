@@ -9,10 +9,10 @@ use dpdk_net::device::{
     ArpFanout, DpdkDevice, Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4Reassembler,
     Ipv4ReassemblyConfig, Ipv4TcpRss,
 };
-use dpdk_net::runtime::{Reactor, ReactorHandle, TcpRssPolicy, UdpRssPolicy};
+use dpdk_net::runtime::{Reactor, ReactorHandle, RxRegistration, TcpRssPolicy, UdpRssPolicy};
 use dpdk_net::socket::TcpListener;
 use dpdk_net_test::eal::init_eal;
-use dpdk_net_test::ring::{Packet, RingPort};
+use dpdk_net_test::ring::{Packet, RingInterrupt, RingPort};
 use dpdk_net_test::watchdog::Watchdog;
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, RxToken, TxToken};
@@ -58,11 +58,26 @@ fn fragment_config() -> Ipv4FragmentConfig {
     }
 }
 
+fn register_ring(
+    mode: PollMode,
+    port: &mut RingPort,
+) -> dpdk_net::Result<Option<Vec<RxRegistration<RingInterrupt>>>> {
+    let Some(threshold) = mode.idle_threshold() else {
+        return Ok(None);
+    };
+    Ok(Some(
+        port.enable_rx_interrupts()?
+            .into_iter()
+            .map(|rx| RxRegistration::new(rx, threshold))
+            .collect(),
+    ))
+}
+
 fn prepare_software_model(
     port: &RingPort,
     pool: Arc<MemPool>,
     rss: Arc<Ipv4TcpRss>,
-) -> dpdk_net::Result<NetworkSetup> {
+) -> dpdk_net::Result<NetworkSetup<RingInterrupt>> {
     fragment_config().reassembly.validate()?;
     Ok(NetworkSetup {
         port_id: port.dev.port_id(),
@@ -374,6 +389,136 @@ fn buffered_fragments_progress_during_tx_backpressure(
     Ok(())
 }
 
+fn packet_arriving_during_arm_is_rechecked(
+    port: &mut RingPort,
+    pool: &Arc<MemPool>,
+    rss: Arc<Ipv4TcpRss>,
+) -> dpdk_net::Result<()> {
+    use crate::TokioRuntime;
+    use dpdk_net::api::rte::interrupt::ArmResult;
+    use dpdk_net::runtime::{NetworkPoller, RxSource};
+    use dpdk_net_test::ring::PacketRing;
+    use std::num::NonZeroU32;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::task::{Context, Waker};
+
+    struct InjectOnArm<'a> {
+        rx: RingInterrupt,
+        ring: &'a PacketRing,
+        packet: Option<Packet>,
+    }
+
+    impl AsFd for InjectOnArm<'_> {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.rx.as_fd()
+        }
+    }
+
+    impl RxSource for InjectOnArm<'_> {
+        fn arm(&mut self) -> dpdk_net::api::Result<ArmResult> {
+            // Publish between the empty first turn and enabling notifications.
+            if let Some(packet) = self.packet.take() {
+                assert!(self.ring.enqueue(packet).is_ok());
+            }
+            RxSource::arm(&mut self.rx)
+        }
+
+        fn finish(&mut self) -> dpdk_net::api::Result<()> {
+            assert_eq!(self.rx.finish()?, 0, "Masked arrival signaled RX");
+            Ok(())
+        }
+
+        fn close(self) -> dpdk_net::api::Result<()> {
+            self.rx.close()
+        }
+    }
+
+    let (network, mut workers) = prepare_software_model(port, pool.clone(), rss)?.prepare()?;
+    let worker = workers.remove(0);
+    let reactor = network.create_reactor(worker.queue, worker.arp, worker.fragments);
+    let source = InjectOnArm {
+        rx: port.enable_rx_interrupts()?.remove(0),
+        ring: &port.rx[0],
+        packet: Some(Packet::new(pool, &[0; 60])?),
+    };
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let _enter = runtime.enter();
+    let registration = RxRegistration::new(source, NonZeroU32::MIN);
+    let mut driver = NetworkPoller::new(TokioRuntime, reactor, Some(registration))?;
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(driver.poll_network(&mut cx)?.is_ready());
+    assert!(port.rx[0].is_empty());
+    driver.resume(&mut cx)?;
+    assert!(driver.poll_network(&mut cx)?.is_pending());
+    driver.resume(&mut cx)?;
+    driver.close()
+}
+
+fn worker_rearms_after_timer_and_rx_wakes(
+    port: &mut RingPort,
+    pool: &Arc<MemPool>,
+    rss: Arc<Ipv4TcpRss>,
+) -> dpdk_net::Result<()> {
+    use crate::TokioRuntime;
+    use dpdk_net::runtime::NetworkPoller;
+    use std::task::{Context, Wake, Waker};
+    use tokio::time::{advance, timeout};
+
+    struct WakeSignal(tokio::sync::Notify);
+    impl Wake for WakeSignal {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let mut setup = prepare_software_model(port, pool.clone(), rss)?;
+    setup.interrupts = register_ring(PollMode::Interrupt, port)?;
+    let (network, mut workers) = setup.prepare()?;
+    let worker = workers.remove(0);
+    let reactor = network.create_reactor(worker.queue, worker.arp, worker.fragments);
+    Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()?
+        .block_on(async {
+            let mut driver = NetworkPoller::new(TokioRuntime, reactor, worker.interrupt)?;
+            driver.probe()?;
+            // Put Tokio well ahead of wall time. A wall-clock safety deadline
+            // would now expire immediately instead of parking the worker.
+            advance(Duration::from_secs(1)).await;
+            for inject in [false, true, true, false] {
+                // Only the driver's waker can complete this notification.
+                let signal = Arc::new(WakeSignal(tokio::sync::Notify::new()));
+                let waker = Waker::from(signal.clone());
+                let mut cx = Context::from_waker(&waker);
+                let start = tokio::time::Instant::now();
+                assert!(driver.poll_network(&mut cx)?.is_pending());
+                if inject {
+                    port.rx[0]
+                        .enqueue(Packet::new(pool, &[0; 60])?)
+                        .map_err(|_| "RX ring full")?;
+                    // Let the I/O driver run without advancing to the safety timer.
+                    tokio::task::yield_now().await;
+                }
+                timeout(Duration::from_secs(1), signal.0.notified()).await?;
+                if inject {
+                    assert!(start.elapsed().is_zero(), "Timer masked a missed RX wake");
+                } else {
+                    assert!(start.elapsed() >= Duration::from_millis(10));
+                }
+                driver.resume(&mut cx)?;
+                if inject {
+                    assert!(driver.poll_network(&mut cx)?.is_ready());
+                    assert!(port.rx[0].is_empty());
+                }
+            }
+            driver.handle().shutdown_sockets();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(driver.poll_network(&mut cx)?.is_ready());
+            driver.close()
+        })
+}
+
 fn sleeping_owner_expires_fragments_after_callback_returns(
     port: &mut RingPort,
     pool: &Arc<MemPool>,
@@ -381,7 +526,7 @@ fn sleeping_owner_expires_fragments_after_callback_returns(
 ) -> dpdk_net::Result<()> {
     let available = pool.avail_count();
     let mut setup = prepare_software_model(port, pool.clone(), rss)?;
-    setup.interrupts = PollMode::Interrupt.register_ring(port)?;
+    setup.interrupts = register_ring(PollMode::Interrupt, port)?;
     let fragments = split_ipv4(&tcp_frame(50009, setup.mac), 24, 1300);
     port.rx[0]
         .enqueue(Packet::new(pool, &fragments[0])?)
@@ -728,6 +873,8 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
     device_ingress_contracts(&server, &pool, rss.clone())?;
     reactor_preserves_monotonic_fragment_deadlines(&server, &pool, rss.clone())?;
     buffered_fragments_progress_during_tx_backpressure(&server, &pool, rss.clone())?;
+    packet_arriving_during_arm_is_rechecked(&mut server, &pool, rss.clone())?;
+    worker_rearms_after_timer_and_rx_wakes(&mut server, &pool, rss.clone())?;
     sleeping_owner_expires_fragments_after_callback_returns(&mut server, &pool, rss.clone())?;
     let server = Arc::new(server);
     let peer_port = Arc::new(peer_port);

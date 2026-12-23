@@ -6,7 +6,7 @@ use super::device::AppDevice;
 use super::network::{NetworkSetup, SharedNetwork};
 use crate::WorkerContext;
 use dpdk_net::api::rte::lcore::Lcore;
-use dpdk_net::runtime::{TcpRssPolicy, UdpRssPolicy};
+use dpdk_net::runtime::{RxSource, TcpRssPolicy, UdpRssPolicy};
 use smoltcp::wire::EthernetAddress;
 use std::future::Future;
 use std::sync::Arc;
@@ -52,7 +52,7 @@ impl AppRunner {
             lcores,
             // SAFETY: We exclusively own the started port until all registrations
             // have been dropped, including on setup failure or partial launch.
-            interrupts: unsafe { app.poll_mode.register(device.port())? },
+            interrupts: unsafe { app.poll_mode.register_port(device.port())? },
             fragments: None,
             tcp_rss: if app.tcp_active_open_rss && queues > 1 {
                 Some(TcpRssPolicy::query(port_id, ip, queues)?)
@@ -102,8 +102,9 @@ impl SharedState {
 
 /// Prepare and run the queues without taking ownership of their port. The caller
 /// keeps the device alive until all launched lcores and the final callback exit.
-pub(super) fn run_workers<F, Fut>(setup: NetworkSetup, server: F) -> dpdk_net::Result<()>
+pub(super) fn run_workers<S, F, Fut>(setup: NetworkSetup<S>, server: F) -> dpdk_net::Result<()>
 where
+    S: RxSource + Send + 'static,
     F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + 'static,
 {

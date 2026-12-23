@@ -1,15 +1,17 @@
 //! Ring-backed Ethernet fixtures and packet ownership guards.
 
 use dpdk_net::api::rte::eth::{EthDev, EthDevBuilder, RxQueueConf, TxQueueConf};
+use dpdk_net::api::rte::interrupt::ArmResult;
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::api::rte::mbuf::Mbuf;
 use dpdk_net::api::rte::pktmbuf::MemPool;
 use dpdk_net::api::{check_rte_success, rte_errno};
+use dpdk_net::runtime::RxSource;
 use dpdk_net_sys::ffi;
 use nix::errno::Errno;
 use nix::sys::eventfd::{EfdFlags, EventFd};
 use std::ffi::{CStr, CString};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -81,9 +83,30 @@ impl RingInterrupt {
     }
 }
 
+impl AsFd for RingInterrupt {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.fd.as_fd()
+    }
+}
+
 impl AsRawFd for RingInterrupt {
     fn as_raw_fd(&self) -> RawFd {
         self.0.fd.as_raw_fd()
+    }
+}
+
+impl RxSource for RingInterrupt {
+    fn arm(&mut self) -> nix::Result<ArmResult> {
+        RingInterrupt::arm(self).map(|()| ArmResult::Armed)
+    }
+
+    fn finish(&mut self) -> nix::Result<()> {
+        RingInterrupt::finish(self).map(|_| ())
+    }
+
+    fn close(self) -> nix::Result<()> {
+        // The ring holds only a weak reference to this handle's signal.
+        Ok(())
     }
 }
 

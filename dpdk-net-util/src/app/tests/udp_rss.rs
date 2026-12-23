@@ -153,7 +153,7 @@ pub(super) fn clients_follow_udp_reverse_tuples(
         ip: SERVER,
         gateway: PEER,
         lcores: Lcore::all().collect(),
-        interrupts: mode.register_ring(&mut client)?,
+        interrupts: register_ring(mode, &mut client)?,
         fragments: None,
         tcp_rss: None,
         udp_rss: Some(UdpRssPolicy::for_software_test(

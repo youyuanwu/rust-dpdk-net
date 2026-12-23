@@ -28,4 +28,4 @@ dpdk-net = { workspace = true, features = ["test-utils"] }
 http-body-util.workspace = true
 dpdk-net-test.workspace = true
 serial_test.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "test-util"] }

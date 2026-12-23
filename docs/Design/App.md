@@ -21,7 +21,8 @@ the runtime, reactor, application future and sockets are created on the owner.
 | [Network setup](../../dpdk-net-util/src/app/network.rs) | `NetworkSetup::prepare` validates steering and splits resources into one `SharedNetwork` and one `WorkerResources` per lcore. |
 | [Coordination](../../dpdk-net-util/src/app/coordination.rs) | Synchronize workers, signal cancellation and collect errors without depending on a port or reactor. |
 | [Worker runtime](../../dpdk-net-util/src/app/worker.rs) | Drive the `LocalSet` and reactor on one lcore, cancel tasks and drain sockets. |
-| [Polling driver](../../dpdk-net-util/src/app/worker/polling.rs) | Decide whether to self-wake or [wait for RX and deadlines](../../dpdk-net-util/src/app/worker/rx_interrupt.rs). |
+| [Tokio adapter](../../dpdk-net-util/src/tokio.rs) | Implement the [worker-local runtime contracts](../../dpdk-net/src/runtime/notifier.rs) with `AsyncFd` and `Sleep`. |
+| [Network polling](../../dpdk-net/src/runtime/polling.rs) | `NetworkPoller` owns the worker's reactor and optional interrupt wait, registers network wakes and acknowledges each arm. |
 | [Network reactor](../../dpdk-net/src/runtime/reactor.rs) | Drive bounded smoltcp turns and expose readiness and deadlines without depending on Tokio. |
 | [Socket ownership](../../dpdk-net/src/runtime/sockets.rs) | Retain TCP/UDP port leases and reclaim retired sockets. |
 

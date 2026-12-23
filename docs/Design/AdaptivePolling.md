@@ -1,7 +1,7 @@
 # Interrupt-assisted RX and adaptive polling
 
 **Status: Experimental.** [RX interrupt registration](../../dpdk-net/src/api/rte/interrupt.rs)
-and the [worker waiting policy](../../dpdk-net-util/src/app/worker/polling.rs) are
+and the [core polling policy](../../dpdk-net/src/runtime/polling.rs) are
 implemented. Busy polling remains the default. Ring tests use synthetic
 notifications; hardware qualification and performance measurements are pending.
 
@@ -49,18 +49,26 @@ moderation are separate tuning options, not part of this change.
 ## Runtime integration
 
 All modes share the [worker runtime](../../dpdk-net-util/src/app/worker.rs).
-It polls local work, runs one bounded [reactor turn](../../dpdk-net/src/runtime/reactor.rs)
-and delegates the idle decision to the [polling driver](../../dpdk-net-util/src/app/worker/polling.rs).
-Only the waiting modes arm RX and check for additional work before parking.
+It polls local work before networking and checks cancellation before parking.
+`PollMode` lives in `dpdk_net::runtime` and is re-exported by `dpdk_net_util`.
+The [core poller](../../dpdk-net/src/runtime/polling.rs) decides whether a
+worker may sleep and registers network wakes through the [runtime and
+notifier traits](../../dpdk-net/src/runtime/notifier.rs). They use static
+dispatch and do not require `Send` or `Sync`. The [Tokio adapter](../../dpdk-net-util/src/tokio.rs)
+provides descriptor readiness and timers without owning the interrupt source.
 
 - **`dpdk-net-sys` and `dpdk-net`:** expose the required ethdev and epoll
   calls through [bindings](../../dpdk-net-sys/build.rs) and safe
   [queue wrappers](../../dpdk-net/src/api/rte/queue.rs). Keep the interrupt
   registration in a non-cloneable worker-owned guard, not the copyable
-  `RxQueue`. Expose a bounded reactor turn that takes `now` and reports
-  progress. Let the worker query the next deadline when considering sleep.
-  Keep the core crate independent of Tokio.
-- **`dpdk-net-util`:** own the waiting policy and Tokio integration. Enable
+  `RxQueue`. `RxRegistration` carries only the [RX source](../../dpdk-net/src/api/rte/interrupt.rs)
+  and idle threshold to the worker. `NetworkPoller` owns the matching reactor.
+  Its `poll_network(cx)` drives a bounded [reactor turn](../../dpdk-net/src/runtime/reactor.rs)
+  and returns `Ready` to reschedule or `Pending` after registering the
+  network wakes. Only waiting modes allocate an executor registration and timer.
+  Call `NetworkPoller::resume` before checking cancellation so the notifier
+  observes readiness and finishes any outstanding arm, even on a non-RX wake.
+- **`dpdk-net-util`:** provide the Tokio integration. Enable
   Tokio I/O and time drivers on the current-thread runtime for waiting modes
   (including the required `net` and `time` features). Run the reactor alongside
   the application `LocalSet`, not inside its cancellation scope. Never block
@@ -93,9 +101,11 @@ to amortize driver polls; batching must not starve application tasks.
    overwriting the first set of MSI-X eventfds if interrupts are already
    requested. Roll back only after the first configuration succeeds; a
    rejected first configure must leave an already-running port alone.
-2. After port start and **before launching workers**, the main lcore selects
-   the driver policy from the ethdev name (including `mlx5_pci` and
-   `mlx5_auxiliary`) and collects `rte_eth_dev_rx_intr_ctl_q_get_fd()`
+2. After port start and **before launching workers**, the main lcore calls
+   [`PollMode::register_port`](../../dpdk-net/src/runtime/polling.rs). Busy
+   mode skips registration. For waiting modes, the core selects the driver
+   policy from the ethdev name (including `mlx5_pci` and `mlx5_auxiliary`)
+   and collects `rte_eth_dev_rx_intr_ctl_q_get_fd()`
    for every queue. Reject negative or duplicate descriptors before registering
    any queue. Require exclusive use of independent RX vectors. A successful
    registration is not proof of exclusivity: DPDK 25.11.3
@@ -110,8 +120,11 @@ to amortize driver polls; batching must not starve application tasks.
    need no mutex. All multi-queue ports serialize enable/disable calls with
    one per-port lock. RSS steers packets but does not isolate port-level state.
    Never hold the lock while polling packets, dispatching events or awaiting.
-4. Within each worker's runtime, watch the **private epoll instance** with
-   Tokio `AsyncFd`. Never read or close the PMD-owned descriptor directly.
+4. On the owning worker, pass a borrowed descriptor for the **private epoll
+   instance** to `Runtime::register`. `TokioRuntime` duplicates it once per
+   queue and registers the duplicate with `AsyncFd`. Never read or close the
+   PMD-owned descriptor directly. If notifier registration fails, explicitly
+   close the RX source and report both errors if cleanup also fails.
    Verify enable succeeds, then finish the probe with the driver-specific
    sequence below. Do not require a packet to arrive for startup to succeed.
 
@@ -200,8 +213,10 @@ reason to poll, not evidence that a packet is still queued.
    when the reactor has no deadline. Earlier protocol or fragment deadlines win.
    On every exit after enable, including work found by the recheck, run the
    driver's finish sequence, reset the idle count and recheck actual work.
-   The worker-local [IdleWait](../../dpdk-net-util/src/app/worker/rx_interrupt.rs) owns
-   the idle counter, RX registration, armed state and timer across turns.
+   The poller's optional `InterruptWait` retains the source, idle counter,
+   armed state, notifier and timer across turns. The notifier must capture
+   the observed edge before the drain and
+   clear only that edge after a successful drain.
 
 A zero-length burst is not proof of an empty queue. With DPDK 25.11.3
 [virtio split rings](https://github.com/DPDK/dpdk/blob/v25.11.3/drivers/net/virtio/virtio_rxtx.c#L1010),
@@ -254,20 +269,26 @@ cleanup errors as well as the original failure.
 
 Stop starting new waits. On the owning lcore, finish any active wait and
 service outstanding notifications according to the driver policy. Do not
-wait for a future packet to complete shutdown. Detach the private epoll fd
-from Tokio with `AsyncFd::into_inner`, remove the DPDK registration with
-`RTE_INTR_EVENT_DEL`, then close the private epoll fd.
+wait for a future packet to complete shutdown. Drop the notifier to deregister
+and close the duplicate, remove the DPDK registration with `RTE_INTR_EVENT_DEL`,
+then close the original private epoll fd.
 Only after all workers have exited may the main lcore stop and close the
 port. The PMD owns any remaining hardware arm and its descriptor until device
 teardown. Apply the same ordering to cancellation and partial startup.
 
 ## Validation and rollout
 
-1. **Test seams:** pass a single monotonic clock to the turn, deadline
-   calculation and timer wait. Pausing Tokio time alone does not advance
-   `std::time::Instant::now()`. Inject an interrupt source through `NetworkSetup`
-   before descriptor validation. [Ring fixtures](MultiQueueTesting.md) use
-   per-queue one-shot eventfds signaled by successful RX enqueues. This tests
+1. **Test seams:** `Runtime::now()` supplies the monotonic clock for both
+   network turns and the absolute deadline passed to `Runtime::sleep_until()`.
+   The Tokio adapter uses Tokio's clock even when paused. The [worker tests](../../dpdk-net-util/src/app/tests.rs)
+   observe the poller's own waker and require RX to wake without advancing
+   virtual time, independently of the safety timer and the test timeout.
+   The [polling tests](../../dpdk-net/src/runtime/polling/tests.rs) use a
+   deterministic runtime for deadline, cancellation and teardown checks.
+   Inject an `RxSource` through `NetworkSetup`
+   before descriptor validation. The [ring fixture](../../dpdk-net-test/src/ring.rs)
+   implements `RxSource` directly using per-queue one-shot eventfds signaled
+   by successful RX enqueues. This tests
    the worker's arm/recheck/wait sequence, not PMD vector registration.
    Model both maskable VFIO events and external completion channels.
 2. **Transition tests:** inject work before enable, between enable and recheck,

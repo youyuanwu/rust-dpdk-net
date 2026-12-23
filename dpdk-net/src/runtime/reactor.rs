@@ -118,7 +118,7 @@ impl ReactorInner<DpdkDevice> {
 /// The async reactor that drives DPDK + smoltcp
 ///
 /// This must be polled repeatedly to make progress on network I/O.
-/// Use with tokio's single-threaded runtime (`current_thread`).
+/// Drive it and its socket futures on the same thread.
 pub struct Reactor<D: Device> {
     inner: Rc<RefCell<ReactorInner<D>>>,
 }
@@ -126,9 +126,9 @@ pub struct Reactor<D: Device> {
 impl Reactor<DpdkDevice> {
     /// Create a new reactor with the given DPDK device and interface.
     ///
-    /// Initialize the interface with
-    /// `smoltcp::time::Instant::from(std::time::Instant::now())` so its timers
-    /// use the same monotonic clock as reactor polling.
+    /// Initialize the interface with the same monotonic clock as reactor polling:
+    /// `std::time::Instant::now()` for standalone polling or [`super::Runtime::now`]
+    /// when using [`super::NetworkPoller`].
     pub fn new(device: DpdkDevice, iface: Interface) -> Self {
         Self::create(device, iface, TcpPortRegistry::standalone(), None)
     }
@@ -250,6 +250,10 @@ impl Reactor<DpdkDevice> {
         self.inner
             .borrow_mut()
             .poll_turn(now, DEFAULT_INGRESS_BATCH_SIZE)
+    }
+
+    pub(super) fn is_shutdown(&self) -> bool {
+        self.inner.borrow().socket_scope_closed
     }
 
     /// Time until the earliest protocol or device deadline. Use the same
