@@ -4,9 +4,10 @@ use super::DpdkApp;
 use super::coordination::Coordination;
 use super::device::AppDevice;
 use super::network::{NetworkSetup, SharedNetwork};
+use super::worker::WorkerResources;
 use crate::WorkerContext;
 use dpdk_net::api::rte::lcore::Lcore;
-use dpdk_net::runtime::{RxSource, TcpRssPolicy, UdpRssPolicy};
+use dpdk_net::runtime::{TcpRssPolicy, UdpRssPolicy};
 use smoltcp::wire::EthernetAddress;
 use std::future::Future;
 use std::sync::Arc;
@@ -14,7 +15,8 @@ use tracing::info;
 
 /// Unlaunched interrupt registrations must also drop before the port.
 pub(super) struct AppRunner {
-    setup: NetworkSetup,
+    pub(super) shared: Arc<SharedState>,
+    workers: Vec<WorkerResources>,
     device: AppDevice,
 }
 
@@ -65,7 +67,12 @@ impl AppRunner {
                 None
             },
         };
-        Ok(Self { setup, device })
+        let (shared, workers) = SharedState::prepare(setup)?;
+        Ok(Self {
+            shared,
+            workers,
+            device,
+        })
     }
 
     pub(super) fn run<F, Fut>(mut self, server: F) -> dpdk_net::Result<()>
@@ -73,7 +80,7 @@ impl AppRunner {
         F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + 'static,
     {
-        let result = run_workers(self.setup, server);
+        let result = launch_workers(self.shared, self.workers, server);
         info!("All workers finished, cleaning up");
         result.and(self.device.close())?;
         info!("DpdkApp shutdown complete");
@@ -89,6 +96,15 @@ pub(super) struct SharedState {
 }
 
 impl SharedState {
+    fn prepare(setup: NetworkSetup) -> dpdk_net::Result<(Arc<Self>, Vec<WorkerResources>)> {
+        let (network, workers) = setup.prepare()?;
+        let shared = Arc::new(Self {
+            network,
+            coordination: Coordination::new(workers.len()),
+        });
+        Ok((shared, workers))
+    }
+
     pub(super) fn cancel(&self) {
         self.coordination.cancel();
         self.network.close_admission();
@@ -102,21 +118,29 @@ impl SharedState {
 
 /// Prepare and run the queues without taking ownership of their port. The caller
 /// keeps the device alive until all launched lcores and the final callback exit.
-pub(super) fn run_workers<S, F, Fut>(setup: NetworkSetup<S>, server: F) -> dpdk_net::Result<()>
+#[cfg(test)]
+pub(super) fn run_workers<F, Fut>(setup: NetworkSetup, server: F) -> dpdk_net::Result<()>
 where
-    S: RxSource + Send + 'static,
     F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + 'static,
 {
-    let (network, mut workers) = setup.prepare()?;
+    let (shared, workers) = SharedState::prepare(setup)?;
+    launch_workers(shared, workers, server)
+}
+
+fn launch_workers<F, Fut>(
+    shared: Arc<SharedState>,
+    mut workers: Vec<WorkerResources>,
+    server: F,
+) -> dpdk_net::Result<()>
+where
+    F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
     let main = workers
         .iter()
         .position(|worker| worker.lcore.is_main())
         .ok_or("Main lcore is missing from the worker group")?;
-    let shared = Arc::new(SharedState {
-        network,
-        coordination: Coordination::new(workers.len()),
-    });
     let main = workers.remove(main);
     let server = Arc::new(server);
     let mut launched = Vec::with_capacity(workers.len());

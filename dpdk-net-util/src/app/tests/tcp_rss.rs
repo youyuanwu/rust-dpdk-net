@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 const LATE_PEER: Ipv4Address = Ipv4Address::new(10, 77, 0, 3);
-const RETA: [u16; 8] = [1, 0, 1, 1, 0, 0, 1, 0];
+const RETA: [u16; 2] = [0, 1];
 
 fn reply_queue(remote: Ipv4Address, port: u16) -> u16 {
     reference_reply_queue(&RSS_KEY_40, &RETA, remote, 8080, SERVER, port)
@@ -39,25 +39,14 @@ pub(super) fn reference_reply_queue(
     reta[hash as usize & (reta.len() - 1)]
 }
 
-fn network_setup(port: &RingPort, pool: Arc<MemPool>) -> dpdk_net::Result<NetworkSetup> {
-    Ok(NetworkSetup {
-        port_id: port.dev.port_id(),
-        pool,
-        mac: EthernetAddress(port.dev.mac_addr()?.addr_bytes),
-        ip: SERVER,
-        gateway: PEER,
-        lcores: Lcore::all().collect(),
-        interrupts: None,
-        fragments: None,
-        tcp_rss: Some(TcpRssPolicy::for_software_test(
-            port.dev.port_id(),
-            SERVER,
-            &RSS_KEY_40,
-            RETA.to_vec(),
-            2,
-        )?),
-        udp_rss: None,
-    })
+fn tcp_app(port: &RingPort) -> DpdkApp {
+    DpdkApp::new()
+        .eth_dev(port.dev.port_id())
+        .ip(SERVER)
+        .gateway(PEER)
+        .mbufs_per_queue(1024)
+        .descriptors(128, 128)
+        .tcp_active_open_rss()
 }
 
 async fn exchange(
@@ -149,11 +138,10 @@ impl Fabric {
                 let ip = Ipv4Packet::new_checked(ethernet.payload())?;
                 let tcp = TcpPacket::new_checked(ip.payload())?;
                 assert_eq!(ip.dst_addr(), SERVER);
-                reply_queue(ip.src_addr(), tcp.dst_port()) as usize
+                reply_queue(ip.src_addr(), tcp.dst_port())
             };
-            self.client.rx[queue]
-                .enqueue(packet)
-                .map_err(|_| "Client RX full")?;
+            let actual = self.client.inject(packet).map_err(|_| "Client RX full")?;
+            assert_eq!(actual, queue, "PMD and reference TCP RSS disagree");
         }
         Ok(())
     }
@@ -249,14 +237,12 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
     let pool = Arc::new(MemPool::create(
         name.as_str(),
         &MemPoolConfig::new()
-            .num_mbufs(8191)
+            .num_mbufs(4095)
             .cache_size(0)
             .data_room_size(2176),
     )?);
     let available = pool.avail_count();
-    let mut client = RingPort::new(&name, 2, 512, &pool, Some(&pool))?;
-    client.start(&pool)?;
-    let setup = network_setup(&client, pool.clone())?;
+    let client = RingPort::new(&name, 2, 512, &pool, None)?;
     let mut peer = RingPort::new(
         &format!("rss_peer_{}", std::process::id()),
         1,
@@ -268,7 +254,6 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
     let client = Arc::new(client);
     let peer = Arc::new(peer);
     let zero_finished = Arc::new(AtomicBool::new(false));
-    let finished = Arc::new(AtomicBool::new(false));
     let seen_cancel = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
     let (bridge, bridge_workers) = DpdkBridge::pair();
     let bridge_workers = Arc::new(bridge_workers);
@@ -288,11 +273,8 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
         late_arp: false,
         zero_finished: zero_finished.clone(),
     };
-    let controller = {
-        let finished = finished.clone();
-        std::thread::spawn(move || fabric.run(finished))
-    };
-    let result = run_workers(setup, move |ctx| {
+    let app = tcp_app(&client);
+    let worker = move |ctx: WorkerContext| {
         let zero_finished = zero_finished.clone();
         let seen_cancel = seen_cancel.clone();
         let bridge = bridge.clone();
@@ -389,10 +371,8 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
                 exchange(late, queue, 4, 1).await.unwrap();
             }
         }
-    });
-    finished.store(true, Ordering::Release);
-    controller.join().map_err(|_| "RSS fabric panicked")??;
-    result?;
+    };
+    with_peer(app, |done| fabric.run(done), worker)?;
     let mut client = Arc::try_unwrap(client).unwrap_or_else(|_| panic!("Client handles escaped"));
     let mut peer = Arc::try_unwrap(peer).unwrap_or_else(|_| panic!("Peer handles escaped"));
     assert!(
@@ -434,10 +414,9 @@ pub(super) fn group_shutdown_cancels_tasks_and_reports_escaped_sockets() -> dpdk
     )?);
     let available = pool.avail_count();
     let mut port = RingPort::new(&name, 2, 128, &pool, Some(&pool))?;
-    port.start(&pool)?;
-    let setup = network_setup(&port, pool.clone())?;
+    let runner = AppRunner::new(tcp_app(&port))?;
     let arp = dpdk_net_test::util::build_arp_reply(
-        setup.mac.0,
+        port.dev.mac_addr()?.addr_bytes,
         SERVER.octets(),
         [2, 0, 0, 0, 0, 2],
         PEER.octets(),
@@ -450,7 +429,7 @@ pub(super) fn group_shutdown_cancels_tasks_and_reports_escaped_sockets() -> dpdk
     let zero_finished = Arc::new(AtomicBool::new(false));
     let probe_requested = Arc::new(AtomicBool::new(false));
     let probe_finished = Arc::new(AtomicBool::new(false));
-    let result = run_workers(setup, move |ctx| {
+    let result = runner.run(move |ctx| {
         let dropped = dropped.clone();
         let zero_finished = zero_finished.clone();
         let probe_requested = probe_requested.clone();
@@ -548,7 +527,9 @@ pub(super) fn group_shutdown_cancels_tasks_and_reports_escaped_sockets() -> dpdk
     Ok(())
 }
 
-pub(super) fn busy_worker_launch_does_not_join_unrelated_work() -> dpdk_net::Result<()> {
+pub(super) fn busy_worker_launch_does_not_join_unrelated_work(
+    mode: PollMode,
+) -> dpdk_net::Result<()> {
     let _watchdog = Watchdog::new(Duration::from_secs(10))?;
     struct BusyWorker {
         lcore: Lcore,
@@ -570,8 +551,7 @@ pub(super) fn busy_worker_launch_does_not_join_unrelated_work() -> dpdk_net::Res
     )?);
     let available = pool.avail_count();
     let mut port = RingPort::new(&name, 2, 128, &pool, Some(&pool))?;
-    port.start(&pool)?;
-    let setup = network_setup(&port, pool.clone())?;
+    let runner = AppRunner::new(tcp_app(&port).poll_mode(mode))?;
     let lcore = Lcore::workers().next().expect("Missing worker lcore");
     let release = Arc::new(AtomicBool::new(false));
     let released = release.clone();
@@ -584,7 +564,7 @@ pub(super) fn busy_worker_launch_does_not_join_unrelated_work() -> dpdk_net::Res
     let busy = BusyWorker { lcore, release };
     let called = Arc::new(AtomicBool::new(false));
     let report = called.clone();
-    let result = run_workers(setup, move |_| {
+    let result = runner.run(move |_| {
         report.store(true, Ordering::Release);
         async {}
     });
@@ -606,7 +586,9 @@ pub(super) fn busy_worker_launch_does_not_join_unrelated_work() -> dpdk_net::Res
     Ok(())
 }
 
-pub(super) fn unsupported_startup_and_worker_panic_fail_closed() -> dpdk_net::Result<()> {
+pub(super) fn unsupported_startup_and_worker_panic_fail_closed(
+    mode: PollMode,
+) -> dpdk_net::Result<()> {
     let _watchdog = Watchdog::new(Duration::from_secs(20))?;
     let name = format!("rss_fail_{}", std::process::id());
     let pool = Arc::new(MemPool::create(
@@ -617,7 +599,8 @@ pub(super) fn unsupported_startup_and_worker_panic_fail_closed() -> dpdk_net::Re
             .data_room_size(2176),
     )?);
     let available = pool.avail_count();
-    let mut port = RingPort::new(&name, 2, 128, &pool, Some(&pool))?;
+    // Single-queue mock ports advertise no RSS capabilities.
+    let mut port = RingPort::new(&name, 1, 128, &pool, Some(&pool))?;
     port.start(&pool)?;
     assert!(TcpRssPolicy::query(port.dev.port_id(), SERVER, 2).is_err());
     let called = Arc::new(AtomicBool::new(false));
@@ -642,8 +625,11 @@ pub(super) fn unsupported_startup_and_worker_panic_fail_closed() -> dpdk_net::Re
         .unwrap();
     assert!(message.contains("qualified RSS-capable device"));
     assert!(!called.load(Ordering::Acquire));
+    port.close()?;
+    drop(port);
+    let mut port = RingPort::new(&name, 2, 128, &pool, Some(&pool))?;
     let ready = Arc::new(AtomicBool::new(false));
-    let result = run_workers(network_setup(&port, pool.clone())?, move |ctx| {
+    let result = AppRunner::new(tcp_app(&port).poll_mode(mode))?.run(move |ctx| {
         let ready = ready.clone();
         async move {
             if ctx.queue_id == 0 {
@@ -663,10 +649,13 @@ pub(super) fn unsupported_startup_and_worker_panic_fail_closed() -> dpdk_net::Re
             .to_string()
             .contains("Injected worker failure")
     );
+    port.close()?;
+    drop(port);
+    let mut port = RingPort::new(&name, 2, 128, &pool, Some(&pool))?;
     let ready = Arc::new(AtomicBool::new(false));
     let task_dropped = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
     let report = task_dropped.clone();
-    let result = run_workers(network_setup(&port, pool.clone())?, move |ctx| {
+    let result = AppRunner::new(tcp_app(&port).poll_mode(mode))?.run(move |ctx| {
         let ready = ready.clone();
         let task_dropped = task_dropped.clone();
         async move {

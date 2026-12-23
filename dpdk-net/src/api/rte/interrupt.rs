@@ -27,6 +27,8 @@ impl Policy {
     fn for_driver(driver: &CStr) -> Option<Self> {
         match driver.to_bytes() {
             b"net_virtio" => Some(Self::Mask),
+            #[cfg(feature = "test-utils")]
+            b"net_mock" => Some(Self::Mask),
             b"mlx5_pci" | b"mlx5_auxiliary" | b"net_mlx5" | b"net_mana" => Some(Self::Completion),
             _ => None,
         }

@@ -117,6 +117,10 @@ static pkg-config metadata, which reaches `libcrypto.pc`.
 `libcrypto.pc` references `libjitterentropy.a` without depending on the package
 that ships it.
 
+`dpdk-net-test` requires DPDK 25.11.3 to match its [vendored driver headers](dpdk-net-test/vendor/dpdk/README.md).
+Check with `pkg-config --modversion libdpdk`. The production crates use the
+public DPDK headers and do not require the driver SDK.
+
 Alternatively, build DPDK from source:
 
 ```sh

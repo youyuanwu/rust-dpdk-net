@@ -57,13 +57,13 @@ endif()
 include(FetchContent)
 
 # DPDK release version used for source fetch, .deb naming, and packaging metadata.
-set(DPDK_VERSION "25.11.2")
+set(DPDK_VERSION "25.11.3")
 
 message(STATUS "Fetching DPDK source code...")
 FetchContent_Declare(
   dpdk
   GIT_REPOSITORY https://github.com/DPDK/dpdk.git
-  GIT_TAG        27757d03e981a1946434e9bf4c9cfb1ab7e03546 # v25.11.2
+  GIT_TAG        4f6640ffddd528599c3cb8a62a701a1e4637f046 # v25.11.3
   GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(dpdk)

@@ -17,12 +17,12 @@ regressions are implemented:
   cover unrelated-reply expiry, rejection of original invalid frames, bounded
   saturation/recovery, network-RX fairness, and reply order within a burst.
 - Shared support lives in the test crate's source modules:
-  [ring fixtures](../../dpdk-net-test/src/ring.rs),
+  [Rust mock PMD](../../dpdk-net-test/src/mock/mod.rs),
   [EAL setup](../../dpdk-net-test/src/eal.rs), and
   [the in-source watchdog](../../dpdk-net-test/src/watchdog.rs).
 
-The virtio gate below remains proposed. The fixture is not an RSS-capable PMD and
-requires no privileged host setup.
+The fixture is an RSS-capable software PMD and requires no privileged host
+setup. The separate virtio gate below remains proposed.
 
 The goal is to test application behavior under deterministic multi-queue packet
 delivery without requiring a physical NIC, root access, hugepages, or VMs.
@@ -59,33 +59,35 @@ through a real RSS-capable PMD.
 
 | Contract | Test environment | What a passing test establishes |
 |----------|------------------|--------------------------------|
-| Application behavior under RSS-like delivery | Software classifier and DPDK rings | Workers handle the flows assigned to their queues, including shared ARP learning |
+| Application configuration and deterministic delivery | Rust `net_mock` PMD and DPDK rings | The ethdev configuration, RSS readback, RX interrupts and worker dispatch agree with the independent test model |
 | RSS configuration and packet steering | RSS-enabled QEMU virtio, optionally a physical NIC | The PMD accepts the requested configuration and received packets follow the effective key, hash types, and RETA |
 
 `net_ring` supports multiple queues but does not calculate RSS hashes or implement
 RSS configuration callbacks. It exposes software FIFOs through the Ethernet API.
 Sending to a particular TX ring does not simulate NIC receive-side hashing.
 
-The [ring fixture](../../dpdk-net-test/src/ring.rs) can simulate one-shot RX
-interrupts independently of steering. Call `RingPort::enable_rx_interrupts()`
-before sharing the port and give each worker its queue's `RingInterrupt`.
-Only the first successful `port.rx[queue].enqueue(packet)` after `arm()`
-signals that queue's nonblocking eventfd. The worker must recheck RX after
-arming and call `finish()` on every wake to mask and drain the eventfd.
-Dropping the handles detaches the signals. TX, failed enqueues and writes
-that bypass the Rust wrapper do not signal. The PMD itself has no RX vectors.
+The [mock driver](../../dpdk-net-test/src/mock/mod.rs) is registered before
+test EAL initialization. `RingPort::new` probes a `net_mock` device and retains
+the peer-facing rings. Pass its port ID to `DpdkApp` without starting it, or
+use `start` / `start_with_interrupts` for a directly managed fixture.
+Use `port.inject(packet)` for normal RSS delivery. Direct
+`port.rx[queue].enqueue(packet)` bypasses steering for queue-specific tests.
 
-Consequently, a passing ring-backed test must not be reported as proof that
-hardware RSS or the production RSS configuration path works.
+Both paths signal the selected queue's nonblocking eventfd once after arming
+and successful publication. TX and failed enqueues do not signal. DPDK owns
+the epoll registration and drains the eventfd; the PMD owns the vectors and
+descriptors until reconfiguration or close. The same `RxInterrupt` guards
+used by hardware must be dropped before teardown. This verifies the production
+configuration path, not hardware behavior.
 
 ## Decision
 
-Build a small software NIC fabric around existing DPDK rings. Do not implement a
-new ring data structure, a full PMD, or a handwritten TCP peer.
+Build a small test-only PMD around existing DPDK rings, not a new ring data
+structure or a handwritten TCP peer.
 
 Use:
 
-- `rte_eth_from_rings()` to expose explicit RX/TX rings as Ethernet queues.
+- Rust ethdev callbacks for queue setup, RX/TX bursts, interrupts and RSS.
 - DPDK's scalar `rte_softrss()` to calculate Toeplitz hashes.
 - A fixed test key and power-of-two redirection table (RETA).
 - An existing smoltcp-based peer to initiate and verify TCP exchanges.
@@ -101,7 +103,7 @@ Single-queue test peer
         |
         | peer TX ring
         v
-Software NIC fabric
+net_mock ingress
   parse packet -> hash tuple -> lookup RETA
         |
         +--> server RX ring 0 --> application worker 0
@@ -117,9 +119,9 @@ Software NIC fabric -> peer RX ring -> test peer
 Server RX and TX rings are distinct. Unlike the existing loopback setup, worker
 TX packets must not loop back into that worker's RX queue.
 
-The fabric drains all server TX rings into the single-queue peer RX path. Only
-traffic entering the server is RSS-classified in the first version. This avoids
-introducing outbound client queue-affinity handling as a prerequisite.
+The fabric drains application TX rings into the single-queue peer RX path.
+The mock classifies traffic returning to the application for both server and
+outbound TCP/UDP client tests.
 
 ### Execution Model
 
@@ -143,38 +145,40 @@ Use a separate peer port and mempool where needed to reuse the existing
 
 ### Steering Model
 
-The initial supported fixture traffic is Ethernet, ARP, and unfragmented IPv4 TCP.
-IPv6, UDP RSS, VLANs, tunnels, and fragmented IP packets are out of scope.
+The PMD hashes ordinary unfragmented IPv4 TCP/UDP and plain IPv6 TCP tuples.
+ARP, IPv4 fragments and traffic outside the enabled hash types go to queue 0.
 
 For incoming IPv4 TCP:
 
 1. Validate frame lengths and headers, including the IPv4 header length.
 2. Extract source/destination IPv4 addresses and source/destination TCP ports in
    the order and host byte order required by `rte_softrss()`.
-3. Calculate the hash using an immutable test key.
+3. Calculate the hash using the configured 40-byte key.
 4. Compute `index = hash & (reta.len() - 1)`.
 5. Enqueue the packet into `server_rx[reta[index]]`.
 
-Reject empty or non-power-of-two RETAs and entries outside the configured queue
-range before starting workers. Use a fixed 128-entry table initially, with entries
-assigned round-robin across the active queues.
+Multiqueue ports expose a 64-entry RETA. The normal builder programs a
+round-robin table. The PMD supports masked updates and readback and rejects
+entries outside the configured queue range.
 
 ARP goes to queue 0 without hashing, matching the assumption made by the current
 shared ARP implementation. This is a declared model assumption, not a guarantee
 about every physical NIC. Unexpected or malformed fixture traffic fails the test
 with an explicit diagnostic rather than silently falling back to queue 0.
 
-The software key and RETA are test-owned. `net_ring` cannot obtain them from the
-production RSS configuration APIs. Do not advertise a fake nonzero RETA size or
-suppress RSS capability checks merely to make the harness look like hardware.
+Tests compare the selected queue to independent reference vectors. The
+`test-utils` feature allows `net_mock` in the RSS and interrupt driver
+policies without enabling arbitrary PMDs in production.
 
 ### Native Helpers
 
 Keep generic native bindings in the [sys crate](../../dpdk-net-sys/build.rs).
 Bind exported ring/port lifecycle functions directly and wrap static-inline
 ring transfers and software hashing alongside the existing
-[C wrappers](../../dpdk-net-sys/src/wrapper.c). Reuse its DPDK compiler flags and
-bindgen pipeline rather than adding a second native build step to the test crate.
+[C wrappers](../../dpdk-net-sys/src/wrapper.c). Driver-only bindings are private
+to the test crate. Its [build script](../../dpdk-net-test/build.rs) uses
+[version-matched headers](../../dpdk-net-test/vendor/dpdk/README.md) and
+generates wrappers for inline DPDK driver helpers.
 
 Keep raw pointers private to the test crate's ring fixtures. Export reusable
 ring/packet ownership helpers, EAL setup, and the watchdog from their respective
@@ -188,16 +192,26 @@ Create the ring-backed server port before calling `DpdkApp::run()` and pass its
 actual port ID to the builder. The app should discover its enabled lcores and
 configure the matching number of queues normally.
 
-Because `net_ring` reports no RSS RETA, the app takes its existing non-RSS
-configuration path. Its warning about unsupported RSS is expected for this
-fixture: the external fabric, not the PMD, supplies packet distribution.
-This intentionally leaves RSS programming to the separate virtio gate.
+The app configures RSS through ethdev and queries the effective settings for
+strict TCP and UDP clients. Both multiqueue TCP echo and UDP client tests cover
+busy, interrupt and adaptive modes. The TCP echo test runs all three modes under
+one EAL initialization, recreating the ports and pool each time. Every server
+queue must signal an RX eventfd in each waiting mode and none in busy mode.
+Before TCP traffic, each waiting worker pauses its clock. A blocking task
+prevents automatic timer advancement, waits for the runtime to park, and
+injects one frame into that worker's queue. The worker must drain it without
+advancing virtual time. A wall-clock deadline fails the test if RX does not
+wake the worker; an eventfd write alone is not proof of a wake.
+
+The [mock PMD regression](../../dpdk-net-test/tests/mock_pmd_test.rs) also
+programs a non-round-robin RETA and checks TCP and UDP client admission against
+readback. Hash zero must select queue one, not `hash % queues`.
 
 The [fragment reassembly tests](IpFragmentation.md#ring-test-startup-seam) use a
 different entry point because the proposed production mode requires strict RSS
 readback and placement qualification. The
 [crate-local harness](../../dpdk-net-util/src/app/tests.rs) supplies an explicit
-software steering model to the same private worker runner used by normal
+steering model from mock RSS readback to the same private worker runner used by normal
 `DpdkApp::run`. It does not add a public steering override or fake PMD
 capabilities. Production startup still supplies no fragment endpoints; adding
 the qualified opt-in and testing rejection of unsupported PMDs remain future
@@ -313,7 +327,8 @@ For ordinary development and CI:
   rings, and a small fixed set of flows.
 - Give connection establishment, exchanges, barriers, and process lifetime
   explicit deadlines. An in-source watchdog exits the integration-test binary
-  after 20 seconds if the scenario or its cleanup hangs. Cancel and join the
+  after 60 seconds for the three-mode TCP echo test and 20 seconds for the
+  ring transport test if the scenario or its cleanup hangs. Cancel and join the
   watchdog on normal completion or unwinding.
 - Surface controller errors, worker failures, unexpected ring saturation, and
   incomplete queue coverage as failures, not logs followed by success.
@@ -331,24 +346,26 @@ failed enqueue leaves ownership with the caller. Bound retries, diagnose queue
 backpressure, and free all packets retained by the fabric during failure cleanup.
 Received mbufs must be returned to their original pools.
 
-Shutdown needs an explicit quiescence handshake. Stop new peer traffic, finish or
-cancel exchanges, and drain/free fabric-held and ring-queued packets while the
-application still owns its mempool. Only then release worker closures to return.
-This matters because `DpdkApp::run()` closes the device and drops the app mempool
-before returning; joining the fabric afterward is not sufficient. Drop each
-port's local packet buffers before freeing its pool, and free rings only after
-all producers and consumers stop. Clean up EAL last.
-
-The application fixture uses a separate peer-owned pool for ingress and peer
-traffic. Server TX mbufs belong to the app pool: the controller copies their
-frames into the peer pool and frees the originals immediately while workers are
-still alive. It never labels an app mbuf with a peer-pool ownership guard.
+The PMD transfers same-pool TX mbufs directly. For a separate application
+pool it copies into the fixture pool before freeing the original. A full ring
+or exhausted destination pool leaves the unsent original with the caller.
+The transport test retries after backpressure and checks both pools recover.
+This prevents queued TX packets
+from outliving the app pool when `DpdkApp::run()` returns. Each ring retains
+its own pool until all queued packets have been freed.
 
 After graceful TCP closure and worker completion events, the controller drains
 and checks all rings, drops its peer/device state, and only then releases the
 worker return barrier. A scoped controller thread cannot outlive EAL teardown.
-External-pool TX rings must remain empty at fixture teardown; a nonempty ring
-fails the executable without dereferencing potentially freed app mbufs.
+The TCP and UDP client harnesses stop and join their peers on unwind. A peer
+error or panic cancels the same worker group, including parked workers and
+barrier waiters. Failed launches and worker panics must leave the port count
+and the process's eventfd and epoll counts unchanged.
+
+An application can close the ethdev while the fixture still owns the vdev.
+Before starting or stopping an ethdev the fixture checks the live name-to-ID
+mapping. Removing the vdev by name remains necessary even if the old port ID
+has been reassigned.
 
 On an unrecoverable hang, the watchdog reports the timeout and exits only its own
 integration-test binary with a nonzero status. This intentionally skips destructors

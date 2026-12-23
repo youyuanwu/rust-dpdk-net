@@ -9,10 +9,10 @@ use dpdk_net::device::{
     ArpFanout, DpdkDevice, Ipv4FragmentConfig, Ipv4FragmentDispatch, Ipv4Reassembler,
     Ipv4ReassemblyConfig, Ipv4TcpRss,
 };
-use dpdk_net::runtime::{Reactor, ReactorHandle, RxRegistration, TcpRssPolicy, UdpRssPolicy};
+use dpdk_net::runtime::{Reactor, ReactorHandle, RxRegistration, TcpRssPolicy};
 use dpdk_net::socket::TcpListener;
 use dpdk_net_test::eal::init_eal;
-use dpdk_net_test::ring::{Packet, RingInterrupt, RingPort};
+use dpdk_net_test::ring::{Packet, RingPort};
 use dpdk_net_test::watchdog::Watchdog;
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, RxToken, TxToken};
@@ -43,6 +43,45 @@ fn fail(error: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+// Stop the peer when workers finish, and cancel the group if the peer exits
+// first, including while workers are waiting on a socket or drain barrier.
+fn with_peer<F, Fut>(
+    app: DpdkApp,
+    peer: impl FnOnce(Arc<AtomicBool>) -> dpdk_net::Result<()> + Send,
+    worker: F,
+) -> dpdk_net::Result<()>
+where
+    F: Fn(WorkerContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let runner = AppRunner::new(app)?;
+    let shared = runner.shared.clone();
+    let finished = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let stop = Stop(finished.clone());
+        let controller = scope.spawn(|| -> dpdk_net::Result<()> {
+            let _cancel = worker::CancelOnEarlyExit(&shared);
+            peer(finished.clone())?;
+            if !finished.load(Ordering::Acquire) {
+                return Err("RSS peer stopped before the application finished".into());
+            }
+            Ok(())
+        });
+        let result = runner.run(worker);
+        drop(stop);
+        let peer_result = controller
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        peer_result.and(result)
+    })
+}
+
 fn fragment_config() -> Ipv4FragmentConfig {
     Ipv4FragmentConfig {
         reassembly: Ipv4ReassemblyConfig {
@@ -58,26 +97,24 @@ fn fragment_config() -> Ipv4FragmentConfig {
     }
 }
 
-fn register_ring(
-    mode: PollMode,
-    port: &mut RingPort,
-) -> dpdk_net::Result<Option<Vec<RxRegistration<RingInterrupt>>>> {
-    let Some(threshold) = mode.idle_threshold() else {
-        return Ok(None);
-    };
-    Ok(Some(
-        port.enable_rx_interrupts()?
-            .into_iter()
-            .map(|rx| RxRegistration::new(rx, threshold))
-            .collect(),
-    ))
+fn interrupt_fd_counts() -> std::io::Result<(usize, usize)> {
+    let mut counts = (0, 0);
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        let target = std::fs::read_link(entry?.path())?;
+        match target.to_str() {
+            Some("anon_inode:[eventfd]") => counts.0 += 1,
+            Some("anon_inode:[eventpoll]") => counts.1 += 1,
+            _ => {}
+        }
+    }
+    Ok(counts)
 }
 
 fn prepare_software_model(
     port: &RingPort,
     pool: Arc<MemPool>,
     rss: Arc<Ipv4TcpRss>,
-) -> dpdk_net::Result<NetworkSetup<RingInterrupt>> {
+) -> dpdk_net::Result<NetworkSetup> {
     fragment_config().reassembly.validate()?;
     Ok(NetworkSetup {
         port_id: port.dev.port_id(),
@@ -90,7 +127,7 @@ fn prepare_software_model(
         fragments: Some(FragmentSetup {
             rss,
             config: fragment_config(),
-            provenance: "software test model (not PMD qualification)",
+            provenance: "net_mock RSS readback (not hardware qualification)",
         }),
         tcp_rss: None,
         udp_rss: None,
@@ -395,7 +432,7 @@ fn packet_arriving_during_arm_is_rechecked(
     rss: Arc<Ipv4TcpRss>,
 ) -> dpdk_net::Result<()> {
     use crate::TokioRuntime;
-    use dpdk_net::api::rte::interrupt::ArmResult;
+    use dpdk_net::api::rte::interrupt::{ArmResult, RxInterrupt};
     use dpdk_net::runtime::{NetworkPoller, RxSource};
     use dpdk_net_test::ring::PacketRing;
     use std::num::NonZeroU32;
@@ -403,7 +440,7 @@ fn packet_arriving_during_arm_is_rechecked(
     use std::task::{Context, Waker};
 
     struct InjectOnArm<'a> {
-        rx: RingInterrupt,
+        rx: RxInterrupt,
         ring: &'a PacketRing,
         packet: Option<Packet>,
     }
@@ -424,8 +461,7 @@ fn packet_arriving_during_arm_is_rechecked(
         }
 
         fn finish(&mut self) -> dpdk_net::api::Result<()> {
-            assert_eq!(self.rx.finish()?, 0, "Masked arrival signaled RX");
-            Ok(())
+            self.rx.finish()
         }
 
         fn close(self) -> dpdk_net::api::Result<()> {
@@ -437,7 +473,7 @@ fn packet_arriving_during_arm_is_rechecked(
     let worker = workers.remove(0);
     let reactor = network.create_reactor(worker.queue, worker.arp, worker.fragments);
     let source = InjectOnArm {
-        rx: port.enable_rx_interrupts()?.remove(0),
+        rx: unsafe { RxInterrupt::register_port(&port.dev)? }.remove(0),
         ring: &port.rx[0],
         packet: Some(Packet::new(pool, &[0; 60])?),
     };
@@ -472,7 +508,7 @@ fn worker_rearms_after_timer_and_rx_wakes(
     }
 
     let mut setup = prepare_software_model(port, pool.clone(), rss)?;
-    setup.interrupts = register_ring(PollMode::Interrupt, port)?;
+    setup.interrupts = unsafe { PollMode::Interrupt.register_port(&port.dev)? };
     let (network, mut workers) = setup.prepare()?;
     let worker = workers.remove(0);
     let reactor = network.create_reactor(worker.queue, worker.arp, worker.fragments);
@@ -526,7 +562,7 @@ fn sleeping_owner_expires_fragments_after_callback_returns(
 ) -> dpdk_net::Result<()> {
     let available = pool.avail_count();
     let mut setup = prepare_software_model(port, pool.clone(), rss)?;
-    setup.interrupts = register_ring(PollMode::Interrupt, port)?;
+    setup.interrupts = unsafe { PollMode::Interrupt.register_port(&port.dev)? };
     let fragments = split_ipv4(&tcp_frame(50009, setup.mac), 24, 1300);
     port.rx[0]
         .enqueue(Packet::new(pool, &fragments[0])?)
@@ -648,9 +684,12 @@ impl Peer {
     }
 
     fn enqueue(&self, bytes: &[u8], queue: u16) -> dpdk_net::Result<()> {
-        self.server.rx[usize::from(queue)]
-            .enqueue(Packet::new(&self.pool, bytes)?)
-            .map_err(|_| "Server RX ring unexpectedly full".into())
+        let actual = self
+            .server
+            .inject(Packet::new(&self.pool, bytes)?)
+            .map_err(|_| "Server RX ring unexpectedly full")?;
+        assert_eq!(actual, queue, "Unexpected PMD fragment steering");
+        Ok(())
     }
 
     fn fragments(&mut self, bytes: &[u8], chunk: usize) -> Vec<Vec<u8>> {
@@ -811,7 +850,9 @@ impl Peer {
     }
 }
 
+// Keep other Tokio runtimes out of the process-wide descriptor snapshots.
 #[test]
+#[serial_test::serial(interrupt_fds)]
 fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_net::Result<()> {
     let _watchdog = Watchdog::new(Duration::from_secs(60))?;
     let name = format!("frag_app_{}", std::process::id());
@@ -826,7 +867,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
     )?);
     let available = pool.avail_count();
     let mut server = RingPort::new(&name, 2, 256, &pool, Some(&pool))?;
-    server.start(&pool)?;
+    server.start_with_interrupts(&pool)?;
     let mut peer_port = RingPort::new(
         &format!("frag_peer_{}", std::process::id()),
         1,
@@ -835,15 +876,13 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
         Some(&pool),
     )?;
     peer_port.start(&pool)?;
-    let rss = Arc::new(Ipv4TcpRss::new(
-        &RSS_KEY_40,
-        (0..128).map(|index| index % 2).collect(),
-        2,
-    )?);
+    let (_, key) = server.dev.rss_hash_conf()?;
+    let rss = Arc::new(Ipv4TcpRss::new(&key, server.dev.query_rss_reta()?, 2)?);
 
     lifecycle::reject_unregistered_caller();
     lifecycle::unlaunched_runner_closes_device(&pool)?;
     lifecycle::callback_drop_closes_device(&pool)?;
+    lifecycle::peer_exit_cancels_workers(&pool)?;
     lifecycle::cancel_before_runtime_drop(&server, &pool, rss.clone())?;
     lifecycle::late_reply_during_drain(&server, &pool, rss.clone())?;
 
@@ -935,11 +974,26 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
         "Fragment service leaked mbufs"
     );
     assert_eq!(EthDev::count_avail(), ports_before);
+    drop(pool);
     // DPDK cannot be reinitialized or move its main lcore to another test thread.
     tcp_rss::rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive()?;
     tcp_rss::group_shutdown_cancels_tasks_and_reports_escaped_sockets()?;
-    tcp_rss::busy_worker_launch_does_not_join_unrelated_work()?;
-    tcp_rss::unsupported_startup_and_worker_panic_fail_closed()?;
+    for mode in [PollMode::Busy, PollMode::Interrupt] {
+        let before = interrupt_fd_counts()?;
+        tcp_rss::busy_worker_launch_does_not_join_unrelated_work(mode)?;
+        assert_eq!(
+            interrupt_fd_counts()?,
+            before,
+            "{mode:?} launch leaked RX descriptors"
+        );
+        tcp_rss::unsupported_startup_and_worker_panic_fail_closed(mode)?;
+        assert_eq!(
+            interrupt_fd_counts()?,
+            before,
+            "{mode:?} panic leaked RX descriptors"
+        );
+        assert_eq!(EthDev::count_avail(), ports_before);
+    }
     udp_rss::clients_follow_udp_reverse_tuples(true, PollMode::Busy)?;
     for mode in [
         PollMode::Busy,

@@ -60,15 +60,15 @@ impl FdNotifier for TokioFdNotifier {
 mod tests {
     use super::*;
     use ::tokio::time::timeout;
-    use dpdk_net_test::ring::RingInterrupt;
     use std::future::poll_fn;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::task::Waker;
     use std::time::Duration;
 
     #[::tokio::test]
+    #[serial_test::serial(interrupt_fds)]
     async fn notifier_owns_its_registration_after_original_fd_closes() -> dpdk_net::Result<()> {
         let (reader, mut writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
@@ -84,15 +84,16 @@ mod tests {
     }
 
     #[::tokio::test]
+    #[serial_test::serial(interrupt_fds)]
     async fn rearm_after_rx_and_non_rx_wakes() -> dpdk_net::Result<()> {
-        let (mut queue, signal) = RingInterrupt::pair()?;
-        let mut notifier = TokioRuntime.register(queue.as_fd())?;
+        let (mut reader, mut writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let mut notifier = TokioRuntime.register(reader.as_fd())?;
         let mut cx = Context::from_waker(Waker::noop());
         for packets in [0, 1, 1] {
-            queue.arm()?;
             assert!(notifier.poll_readable(&mut cx).is_pending());
             if packets != 0 {
-                signal.notify()?;
+                writer.write_all(b"x")?;
                 timeout(
                     Duration::from_secs(1),
                     poll_fn(|cx| notifier.poll_readable(cx)),
@@ -107,14 +108,18 @@ mod tests {
                 assert!(notifier.poll_readable(&mut cx)?.is_ready());
             }
             notifier.acknowledge(&mut cx, || {
-                assert_eq!(queue.finish()?, packets);
+                let mut buf = [0];
+                match reader.read(&mut buf) {
+                    Ok(n) => assert_eq!(n, packets),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => assert_eq!(packets, 0),
+                    Err(e) => return Err(e.into()),
+                }
                 Ok(())
             })?;
         }
         drop(notifier);
-        queue.arm()?;
-        signal.notify()?;
-        assert_eq!(queue.finish()?, 1);
+        writer.write_all(b"x")?;
+        reader.read_exact(&mut [0])?;
         Ok(())
     }
 }

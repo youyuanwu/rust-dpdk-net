@@ -26,6 +26,7 @@ the runtime, reactor, application future and sockets are created on the owner.
 | [Network reactor](../../dpdk-net/src/runtime/reactor.rs) | Drive bounded smoltcp turns and expose readiness and deadlines without depending on Tokio. |
 | [Socket ownership](../../dpdk-net/src/runtime/sockets.rs) | Retain TCP/UDP port leases and reclaim retired sockets. |
 
+`AppRunner` prepares the per-lcore resources and `SharedState` before launch.
 `SharedState` pairs the shared network with worker coordination. Each lcore
 uses `SharedNetwork::create_reactor` to build its own reactor with its queue
 endpoints. Workers rendezvous at three async barriers: after startup, after the last
@@ -156,11 +157,13 @@ tasks and sockets remain active until group shutdown. See [Internals](../Interna
 | vdev | Use Case | External Tools? |
 |------|----------|-----------------|
 | `net_ring` + nodeaction | Integration tests (loopback) | No |
+| `net_mock` | Ring-backed multiqueue, RSS and interrupt tests | No |
 | `net_tap` | External/benchmark testing | Yes (`curl`, `wrk`) |
 
 `net_ring` supports multiple queues but does not implement RSS hashing or RETA
-configuration. See [Multi-Queue and RSS Testing](MultiQueueTesting.md) for the
-proposed ring-backed packet-path tests and separate virtio RSS validation gate.
+configuration. The test crate's Rust `net_mock` PMD implements those callbacks
+and RX interrupts. See [Multi-Queue and RSS Testing](MultiQueueTesting.md) for
+the distinction between software tests and hardware qualification.
 
 ```bash
 # net_ring loopback (two ports sharing a ring)

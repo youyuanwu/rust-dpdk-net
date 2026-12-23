@@ -285,12 +285,12 @@ teardown. Apply the same ordering to cancellation and partial startup.
    virtual time, independently of the safety timer and the test timeout.
    The [polling tests](../../dpdk-net/src/runtime/polling/tests.rs) use a
    deterministic runtime for deadline, cancellation and teardown checks.
-   Inject an `RxSource` through `NetworkSetup`
-   before descriptor validation. The [ring fixture](../../dpdk-net-test/src/ring.rs)
-   implements `RxSource` directly using per-queue one-shot eventfds signaled
-   by successful RX enqueues. This tests
-   the worker's arm/recheck/wait sequence, not PMD vector registration.
-   Model both maskable VFIO events and external completion channels.
+   The [mock PMD](../../dpdk-net-test/src/mock/interrupt.rs) registers independent
+   eventfds as DPDK virtual-device vectors. Successful armed RX enqueues signal
+   the queue once. The normal `PollMode::register_port` path registers, arms,
+   masks and drains them through ethdev and EAL. The `test-utils` feature admits
+   `net_mock` as a maskable driver; this does not qualify VFIO or completion
+   channels. Keep separate deterministic tests for late completion events.
 2. **Transition tests:** inject work before enable, between enable and recheck,
    and between recheck and wait. Exercise timer wake -> disable returns
    `-EAGAIN` -> late completion during polling -> next idle cycle -> new RX.

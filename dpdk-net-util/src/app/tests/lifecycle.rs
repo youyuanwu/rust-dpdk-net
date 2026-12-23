@@ -2,6 +2,54 @@ use super::*;
 use crate::app::coordination::Coordination;
 use std::sync::{Mutex, mpsc};
 
+pub(super) fn peer_exit_cancels_workers(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    let _watchdog = Watchdog::new(Duration::from_secs(10))?;
+    let before = EthDev::count_avail();
+    for panic in [false, true] {
+        let port = RingPort::new("peer_exit", 2, 128, pool, None)?;
+        let app = DpdkApp::new()
+            .eth_dev(port.dev.port_id())
+            .ip(SERVER)
+            .gateway(PEER)
+            .mbufs_per_queue(1024)
+            .descriptors(128, 128)
+            .poll_mode(PollMode::Interrupt);
+        let (ready, started) = mpsc::channel();
+        let result = std::panic::catch_unwind(move || {
+            with_peer(
+                app,
+                move |_| {
+                    for _ in 0..2 {
+                        started.recv_timeout(Duration::from_secs(2))?;
+                    }
+                    if panic {
+                        panic!("Injected peer panic");
+                    }
+                    Err("Injected peer error".into())
+                },
+                move |_| {
+                    ready.send(()).unwrap();
+                    std::future::pending()
+                },
+            )
+        });
+        if panic {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"Injected peer panic")
+            );
+        } else {
+            assert_eq!(
+                result.unwrap().unwrap_err().to_string(),
+                "Injected peer error"
+            );
+        }
+        assert_eq!(EthDev::count_avail(), before);
+        assert!(Lcore::workers().all(|core| core.is_available()));
+    }
+    Ok(())
+}
+
 pub(super) fn reject_unregistered_caller() {
     let panic = std::thread::spawn(|| {
         assert!(Lcore::current().is_none());

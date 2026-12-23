@@ -65,8 +65,9 @@ Readback alone cannot prove the hash algorithm, transformations, or wire
 placement on every PMD. Enabling production support requires a qualified
 PMD/backend profile and packet-level evidence against an independent peer.
 Do not expose an arbitrary key/table override as production qualification.
-Deterministic tests may supply an explicit software model through a private
-prepared-worker seam, without pretending `net_ring` implements RSS.
+The ring-backed `net_mock` PMD implements RSS programming and readback.
+TCP and UDP integration tests use `DpdkApp` startup and independently check
+the PMD's queue choices against a reference Toeplitz implementation.
 
 The application owns stable RSS configuration for the group's lifetime,
 including retained closing sockets. Recheck hash flags/key, RETA, and queue
@@ -244,8 +245,8 @@ data NIC, and Linux 7.0.0-44 on the peer:
 The [TCP RSS tools and instructions](../../tests/e2e/tcp-rss/README.md) describe
 building the Rust client, running the Linux peer, collecting native logs, and
 verifying on-link, routed and fault cases. They are manual tools, not CI steps.
-The `test-utils` feature exposes only software-fixture policy construction; it
-must not be used to bypass native qualification.
+The `test-utils` feature admits `net_mock` for software RSS and RX interrupt
+tests. It must not be used to bypass native qualification.
 
 ## Prior Art
 

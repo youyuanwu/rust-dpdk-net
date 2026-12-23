@@ -73,7 +73,9 @@ impl Snapshot {
             | rss_hf::NONFRAG_IPV6_TCP
             | rss_hf::NONFRAG_IPV4_UDP
             | rss_hf::NONFRAG_IPV6_UDP;
-        if self.driver != b"net_virtio"
+        let supported = self.driver == b"net_virtio"
+            || (cfg!(feature = "test-utils") && self.driver == b"net_mock");
+        if !supported
             || self.queues != queues
             || self.flags & flow == 0
             || self.flags & !allowed != 0
