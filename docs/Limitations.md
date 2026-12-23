@@ -64,9 +64,11 @@ Peer changes, IPv6 RSS clients, and fragmented UDP are unsupported. See
 
 Busy polling is the default and can consume a full core even when idle.
 `DpdkApp` offers experimental [interrupt and adaptive modes](Design/AdaptivePolling.md)
-for virtio, mlx5 and MANA with dedicated RX interrupt descriptors. Unsupported
-configurations fail startup rather than silently falling back. Hardware
-qualification is pending. Waiting modes schedule a safety poll after 10 ms
+for PMDs with dedicated RX interrupt descriptors. Setup errors fail startup
+rather than silently falling back. There is no driver allowlist. Verify
+one-shot wakeups, nonblocking disable and rearming on the target device:
+`-EAGAIN` from disable is treated as an empty completion, not a mask failure.
+Waiting modes schedule a safety poll after 10 ms
 even without traffic, because a driver can return zero packets with more
 queued. Self-waking tasks, TX backpressure and shutdown draining can still
 keep a worker busy.

@@ -52,8 +52,9 @@ The threshold is illustrative, not a tuned default. Waiting modes enable
 Tokio I/O and timers and require independent RX interrupt vectors on every
 queue. Both schedule a safety recheck after 10 ms if nothing else wakes the
 worker, since an empty RX burst can hide queued packets.
-Only virtio, mlx5 and MANA are recognized; hardware qualification is
-pending. Unsupported setups fail startup. Applications must await work rather
+Startup checks descriptors and probes enable/disable rather than matching
+driver names. Verify wakeups and rearming on the target PMD; a successful
+probe alone does not qualify the hardware. Applications must await work rather
 than repeatedly yielding to let workers sleep. See the
 [design and validation plan](../docs/Design/AdaptivePolling.md).
 

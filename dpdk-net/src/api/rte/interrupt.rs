@@ -2,7 +2,6 @@
 //! the worker owns a private epoll instance that can be watched for readability.
 
 use std::collections::HashSet;
-use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -14,26 +13,6 @@ use tracing::error;
 use super::eth::{EthDev, PortId, QueueId};
 use crate::api::error::check_negative_errno;
 use crate::api::{Errno, Result};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Policy {
-    /// Disable masks the queue; DPDK's epoll callback consumes the eventfd.
-    Mask,
-    /// Disable retrieves a completion event that the epoll callback leaves unread.
-    Completion,
-}
-
-impl Policy {
-    fn for_driver(driver: &CStr) -> Option<Self> {
-        match driver.to_bytes() {
-            b"net_virtio" => Some(Self::Mask),
-            #[cfg(feature = "test-utils")]
-            b"net_mock" => Some(Self::Mask),
-            b"mlx5_pci" | b"mlx5_auxiliary" | b"net_mlx5" | b"net_mana" => Some(Self::Completion),
-            _ => None,
-        }
-    }
-}
 
 /// Result of preparing a queue for an interrupt-assisted wait.
 #[must_use]
@@ -134,7 +113,6 @@ pub struct RxInterrupt(Registration<NativePort>);
 struct Registration<O: InterruptOps> {
     port: PortId,
     queue: QueueId,
-    policy: Policy,
     ops: O,
     epoll: Epoll,
     state: State,
@@ -170,14 +148,8 @@ impl RxInterrupt {
     pub unsafe fn register_port(dev: &EthDev) -> crate::Result<Vec<Self>> {
         let port = dev.port_id();
         let info = dev.info()?;
-        if info.driver_name.is_null() {
-            return Err(format!("Port {port}: missing RX interrupt driver name").into());
-        }
-        let driver = unsafe { CStr::from_ptr(info.driver_name) };
-        let policy = Policy::for_driver(driver)
-            .ok_or_else(|| format!("Port {port}: unsupported RX interrupt PMD {driver:?}"))?;
         let ops = NativePort::new(port, info.nb_rx_queues);
-        let queues = Registration::register(port, info.nb_rx_queues, policy, ops)?;
+        let queues = Registration::register(port, info.nb_rx_queues, ops)?;
         Ok(queues.into_iter().map(Self).collect())
     }
 
@@ -213,7 +185,7 @@ impl RxSource for RxInterrupt {
 }
 
 impl<O: InterruptOps> Registration<O> {
-    fn register(port: PortId, queues: u16, policy: Policy, ops: O) -> crate::Result<Vec<Self>>
+    fn register(port: PortId, queues: u16, ops: O) -> crate::Result<Vec<Self>>
     where
         O: Clone,
     {
@@ -243,7 +215,6 @@ impl<O: InterruptOps> Registration<O> {
             registrations.push(Self {
                 port,
                 queue,
-                policy,
                 ops: ops.clone(),
                 epoll,
                 state: State::Registered,
@@ -252,36 +223,28 @@ impl<O: InterruptOps> Registration<O> {
         Ok(registrations)
     }
 
-    /// Report stale notifications even when there is no new epoll edge.
-    /// The caller must recheck RX rather than assume one event per packet.
-    fn drain(&mut self) -> Result<bool> {
-        let mut pending = false;
-        loop {
-            let event = self.ops.dispatch(self.as_raw_fd())?;
-            pending |= event;
-            if self.policy == Policy::Completion {
-                // EAL does not read external completion channels. Disable consumes
-                // one event, or returns EAGAIN without cancelling a one-shot arm.
-                match self.ops.disable(self.queue) {
-                    Ok(()) => {
-                        pending = true;
-                        continue;
-                    }
-                    Err(Errno::EAGAIN) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            if !event {
-                return Ok(pending);
-            }
+    fn disable(&mut self) -> Result<()> {
+        // Some PMDs consume one completion here. A timer or software wake
+        // can win before that completion arrives.
+        match self.ops.disable(self.queue) {
+            Err(Errno::EAGAIN) => Ok(()),
+            result => result,
         }
+    }
+
+    fn service_late_event(&mut self) -> Result<bool> {
+        let pending = self.ops.dispatch(self.as_raw_fd())?;
+        if pending {
+            self.disable()?;
+        }
+        Ok(pending)
     }
 
     fn arm(&mut self) -> Result<ArmResult> {
         if self.state == State::Waiting {
             return Err(Errno::EALREADY);
         }
-        if self.state == State::Polling && self.drain()? {
+        if self.state == State::Polling && self.service_late_event()? {
             return Ok(ArmResult::Retry);
         }
         self.ops.enable(self.queue)?;
@@ -293,18 +256,21 @@ impl<O: InterruptOps> Registration<O> {
         if self.state != State::Waiting {
             return Err(Errno::EINVAL);
         }
-        if self.policy == Policy::Mask {
-            self.ops.disable(self.queue)?;
-        }
+        // Dispatch the queue's private epoll event before disabling, as in
+        // l3fwd-power. Even a failed dispatch must not skip the disable.
+        let dispatch = self.ops.dispatch(self.as_raw_fd());
+        let disable = self.disable();
         self.state = State::Polling;
-        self.drain()?;
-        Ok(())
+        if let (Err(_), Err(error)) = (dispatch, disable) {
+            error!(port = self.port, queue = self.queue, %error, "Failed to disable RX after dispatch failure");
+        }
+        dispatch.and(disable)
     }
 
     fn unregister(&mut self) -> Result<()> {
         let finish = match self.state {
             State::Waiting => self.finish(),
-            State::Polling if self.policy == Policy::Completion => self.drain().map(|_| ()),
+            State::Polling => self.service_late_event().map(|_| ()),
             _ => Ok(()),
         };
         // Attempt DEL even after a finish error, while the private epoll fd is valid.
@@ -332,17 +298,25 @@ impl<O: InterruptOps> Drop for Registration<O> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Call::{Disable, Dispatch, Enable};
     use std::cell::RefCell;
     use std::collections::VecDeque;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Enable(QueueId),
+        Dispatch,
+        Disable(QueueId),
+    }
 
     #[derive(Default)]
     struct FakePort {
         fds: Vec<RawFd>,
         fail_add: Option<QueueId>,
         registrations: RefCell<Vec<(QueueId, u32)>>,
-        enables: RefCell<Vec<QueueId>>,
+        calls: RefCell<Vec<Call>>,
         disables: RefCell<VecDeque<i32>>,
-        events: RefCell<VecDeque<bool>>,
+        events: RefCell<VecDeque<Result<bool>>>,
     }
 
     impl InterruptOps for &FakePort {
@@ -359,11 +333,12 @@ mod tests {
         }
 
         fn enable(&mut self, queue: QueueId) -> Result<()> {
-            self.enables.borrow_mut().push(queue);
+            self.calls.borrow_mut().push(Enable(queue));
             Ok(())
         }
 
-        fn disable(&mut self, _: QueueId) -> Result<()> {
+        fn disable(&mut self, queue: QueueId) -> Result<()> {
+            self.calls.borrow_mut().push(Disable(queue));
             let ret = self
                 .disables
                 .borrow_mut()
@@ -373,19 +348,25 @@ mod tests {
         }
 
         fn dispatch(&self, _: RawFd) -> Result<bool> {
-            Ok(self.events.borrow_mut().pop_front().unwrap_or(false))
+            self.calls.borrow_mut().push(Dispatch);
+            self.events.borrow_mut().pop_front().unwrap_or(Ok(false))
         }
     }
 
     #[test]
-    fn mlx5_bus_driver_names_use_completion_channels() {
-        for driver in [c"mlx5_pci", c"mlx5_auxiliary"] {
-            assert!(matches!(
-                Policy::for_driver(driver),
-                Some(Policy::Completion)
-            ));
-        }
-        assert!(Policy::for_driver(c"mlx5_unknown").is_none());
+    fn dispatch_failure_still_disables_once() -> crate::Result<()> {
+        let port = FakePort {
+            fds: vec![4],
+            events: RefCell::new(VecDeque::from([Err(Errno::EIO)])),
+            disables: RefCell::new(VecDeque::from([0])),
+            ..Default::default()
+        };
+        let mut rx = Registration::register(0, 1, &port)?.remove(0);
+        assert_eq!(rx.arm()?, ArmResult::Armed);
+        assert_eq!(rx.finish(), Err(Errno::EIO));
+        assert_eq!(port.calls.take(), [Enable(0), Dispatch, Disable(0)]);
+        rx.unregister()?;
+        Ok(())
     }
 
     #[test]
@@ -444,7 +425,7 @@ mod tests {
                 fds,
                 ..Default::default()
             };
-            assert!(Registration::register(0, 2, Policy::Mask, &port).is_err());
+            assert!(Registration::register(0, 2, &port).is_err());
             assert!(port.registrations.borrow().is_empty());
         }
     }
@@ -456,7 +437,7 @@ mod tests {
             fail_add: Some(1),
             ..Default::default()
         };
-        assert!(Registration::register(0, 2, Policy::Completion, &port).is_err());
+        assert!(Registration::register(0, 2, &port).is_err());
         assert_eq!(
             *port.registrations.borrow(),
             [
@@ -475,38 +456,43 @@ mod tests {
             disables: RefCell::new(VecDeque::from([empty])),
             ..Default::default()
         };
-        let mut rx = Registration::register(0, 1, Policy::Completion, &port)?.remove(0);
+        let mut rx = Registration::register(0, 1, &port)?.remove(0);
         assert_eq!(rx.arm()?, ArmResult::Armed);
         rx.finish()?;
+        assert_eq!(port.calls.take(), [Enable(0), Dispatch, Disable(0)]);
 
-        // A completion can be pending even when epoll has no new edge.
-        port.disables.borrow_mut().extend([0, empty, empty]);
+        port.events.borrow_mut().push_back(Ok(true));
+        port.disables.borrow_mut().push_back(0);
         assert_eq!(rx.arm()?, ArmResult::Retry);
+        assert_eq!(port.calls.take(), [Dispatch, Disable(0)]);
         assert_eq!(rx.arm()?, ArmResult::Armed);
-        assert_eq!(*port.enables.borrow(), [0, 0]);
-        port.events.borrow_mut().push_back(true);
-        port.disables.borrow_mut().extend([0, empty, empty]);
+        assert_eq!(port.calls.take(), [Dispatch, Enable(0)]);
+        port.events.borrow_mut().push_back(Ok(true));
+        port.disables.borrow_mut().push_back(0);
         rx.finish()?;
+        assert_eq!(port.calls.take(), [Dispatch, Disable(0)]);
         rx.unregister()?;
         assert!(port.disables.borrow().is_empty());
         Ok(())
     }
 
     #[test]
-    fn maskable_queue_disables_on_drop_and_propagates_eagain() -> crate::Result<()> {
+    fn disable_on_drop_and_propagate_non_eagain_errors() -> crate::Result<()> {
         let port = FakePort {
             fds: vec![4, 5],
-            disables: RefCell::new(VecDeque::from([0, -(Errno::EAGAIN as i32)])),
+            disables: RefCell::new(VecDeque::from([0, -(Errno::EIO as i32)])),
             ..Default::default()
         };
-        let mut queues = Registration::register(0, 2, Policy::Mask, &port)?;
+        let mut queues = Registration::register(0, 2, &port)?;
         let mut rx = queues.pop().unwrap();
         assert_eq!(rx.arm()?, ArmResult::Armed);
         assert_eq!(rx.arm(), Err(Errno::EALREADY));
         drop(rx);
+        assert_eq!(port.calls.take(), [Enable(1), Dispatch, Disable(1)]);
         let mut rx = queues.pop().unwrap();
         assert_eq!(rx.arm()?, ArmResult::Armed);
-        assert_eq!(rx.unregister(), Err(Errno::EAGAIN));
+        assert_eq!(rx.unregister(), Err(Errno::EIO));
+        assert_eq!(port.calls.take(), [Enable(0), Dispatch, Disable(0)]);
         assert_eq!(
             port.registrations.borrow()[2..],
             [(1, ffi::RTE_INTR_EVENT_DEL), (0, ffi::RTE_INTR_EVENT_DEL)]

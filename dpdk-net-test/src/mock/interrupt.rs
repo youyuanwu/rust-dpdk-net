@@ -8,10 +8,19 @@ use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptMode {
+    /// EAL reads the eventfd and disable masks the queue.
+    Mask,
+    /// Disable consumes one external event or returns EAGAIN without disarming.
+    Completion,
+}
+
 #[derive(Default)]
 pub(super) struct Signal {
     armed: AtomicBool,
     notifications: AtomicUsize,
+    acknowledgments: AtomicUsize,
     fd: Mutex<Option<EventFd>>,
 }
 
@@ -22,6 +31,10 @@ impl Signal {
 
     pub(super) fn notifications(&self) -> usize {
         self.notifications.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn acknowledgments(&self) -> usize {
+        self.acknowledgments.load(Ordering::Relaxed)
     }
 
     pub(super) fn notify(&self) -> nix::Result<()> {
@@ -37,6 +50,13 @@ impl Signal {
 
     pub(super) fn mask(&self) {
         self.armed.store(false, Ordering::Release);
+    }
+
+    fn acknowledge(&self) -> nix::Result<()> {
+        let fd = self.fd.lock().map_err(|_| Errno::EIO)?;
+        fd.as_ref().ok_or(Errno::ENOTSUP)?.read()?;
+        self.acknowledgments.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -66,11 +86,18 @@ fn notifications_coalesce_until_rearmed() -> nix::Result<()> {
 }
 
 pub(super) unsafe extern "C" fn disable(dev: *mut driver::rte_eth_dev, id: u16) -> c_int {
-    let Some(queue) = unsafe { rings(dev) }.rx.get(usize::from(id)) else {
+    let rings = unsafe { rings(dev) };
+    let Some(queue) = rings.rx.get(usize::from(id)) else {
         return -nix::libc::EINVAL;
     };
-    // DPDK's epoll callback drains the counter, not the PMD.
-    queue.signal.mask();
+    match rings.interrupt_mode {
+        InterruptMode::Mask => queue.signal.mask(),
+        InterruptMode::Completion => {
+            if let Err(error) = queue.signal.acknowledge() {
+                return -(error as c_int);
+            }
+        }
+    }
     0
 }
 
@@ -102,11 +129,18 @@ pub(super) unsafe fn configure(
     }
     let vectors = Vectors(handle);
     let mut fds = Vec::with_capacity(count as usize);
-    unsafe {
-        check_rte_success(driver::rte_intr_type_set(
-            handle,
+    let (kind, flags) = match rings.interrupt_mode {
+        InterruptMode::Mask => (
             driver::rte_intr_handle_type_RTE_INTR_HANDLE_VDEV,
-        ))?;
+            EfdFlags::empty(),
+        ),
+        InterruptMode::Completion => (
+            driver::rte_intr_handle_type_RTE_INTR_HANDLE_EXT,
+            EfdFlags::EFD_SEMAPHORE,
+        ),
+    };
+    unsafe {
+        check_rte_success(driver::rte_intr_type_set(handle, kind))?;
         check_rte_success(driver::rte_intr_efd_counter_size_set(handle, 8))?;
         check_rte_success(driver::rte_intr_nb_efd_set(handle, count))?;
         check_rte_success(driver::rte_intr_max_intr_set(handle, count))?;
@@ -116,7 +150,7 @@ pub(super) unsafe fn configure(
             count,
         ))?;
         for id in 0..count {
-            let fd = EventFd::from_flags(EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)?;
+            let fd = EventFd::from_flags(EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC | flags)?;
             check_rte_success(driver::rte_intr_efds_index_set(handle, id, fd.as_raw_fd()))?;
             let vector = id + driver::RTE_INTR_VEC_RXTX_OFFSET as i32;
             check_rte_success(driver::rte_intr_vec_list_index_set(handle, id, vector))?;

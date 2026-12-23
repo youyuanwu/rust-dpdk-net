@@ -7,7 +7,7 @@ use dpdk_net::device::DpdkDevice;
 use dpdk_net::socket::TcpListener;
 use dpdk_net_sys::ffi;
 use dpdk_net_test::eal::init_eal;
-use dpdk_net_test::ring::{Packet, RingPort};
+use dpdk_net_test::ring::{InterruptMode, Packet, RingPort};
 use dpdk_net_test::watchdog::Watchdog;
 use dpdk_net_util::{DpdkApp, PollMode, WorkerContext};
 use smoltcp::iface::{Config, Interface, SocketSet};
@@ -622,24 +622,31 @@ fn queue_count() -> dpdk_net::Result<u16> {
 
 #[test]
 fn multiqueue_app_tcp_echo() -> dpdk_net::Result<()> {
-    let _watchdog = Watchdog::new(Duration::from_secs(60))?;
+    let _watchdog = Watchdog::new(Duration::from_secs(90))?;
     let queues = queue_count()?;
     let name = format!("appmq_{}", std::process::id());
     let _eal = init_eal(&name, queues)?;
-    for mode in [
-        PollMode::Busy,
-        PollMode::Interrupt,
-        PollMode::Adaptive {
-            idle_poll_threshold: NonZeroU32::new(3).unwrap(),
-        },
-    ] {
-        println!("Running application TCP/ARP coverage with {queues} queues in {mode:?}");
-        run_tcp_echo(&name, queues, mode)?;
+    run_tcp_echo(&name, queues, PollMode::Busy, InterruptMode::Mask)?;
+    for interrupts in [InterruptMode::Mask, InterruptMode::Completion] {
+        for mode in [
+            PollMode::Interrupt,
+            PollMode::Adaptive {
+                idle_poll_threshold: NonZeroU32::new(3).unwrap(),
+            },
+        ] {
+            run_tcp_echo(&name, queues, mode, interrupts)?;
+        }
     }
     Ok(())
 }
 
-fn run_tcp_echo(name: &str, queues: u16, mode: PollMode) -> dpdk_net::Result<()> {
+fn run_tcp_echo(
+    name: &str,
+    queues: u16,
+    mode: PollMode,
+    interrupts: InterruptMode,
+) -> dpdk_net::Result<()> {
+    println!("Running TCP/ARP coverage with {queues} queues in {mode:?}, {interrupts:?} PMD");
     let ports_before = EthDev::count_avail();
     let pool = Arc::new(MemPool::create(
         name,
@@ -649,7 +656,9 @@ fn run_tcp_echo(name: &str, queues: u16, mode: PollMode) -> dpdk_net::Result<()>
             .data_room_size(2176),
     )?);
     let available = pool.avail_count();
-    let server = Arc::new(RingPort::new(name, queues, 256, &pool, None)?);
+    let server = Arc::new(RingPort::new_with_interrupt_mode(
+        name, queues, 256, &pool, None, interrupts,
+    )?);
     let mut peer_port = RingPort::new(
         &format!("peer_{}", std::process::id()),
         1,
@@ -694,9 +703,16 @@ fn run_tcp_echo(name: &str, queues: u16, mode: PollMode) -> dpdk_net::Result<()>
             let mut finished = finished.clone();
             async move {
                 if mode != PollMode::Busy {
-                    check_rx_wake(server, pool, ctx.queue_id)
+                    check_rx_wake(server.clone(), pool, ctx.queue_id)
                         .await
                         .unwrap_or_else(|error| fail_native_test(error));
+                    let queue = ctx.queue_id;
+                    let acks = server.rx[usize::from(queue)].rx_completion_ack_count();
+                    if acks != usize::from(interrupts == InterruptMode::Completion) {
+                        fail_native_test(format!(
+                            "{interrupts:?}: queue {queue} acknowledged {acks} completions for one RX wake"
+                        ));
+                    }
                 }
                 serve_worker(ctx, &events, queues)
                     .await

@@ -7,6 +7,7 @@ mod rss;
 use dpdk_net::api::rte::eth::{EthConf, EthDev, EthDevBuilder, RxQueueConf, TxQueueConf};
 use dpdk_net::api::rte::pktmbuf::MemPool;
 use dpdk_net_sys::ffi;
+pub use interrupt::InterruptMode;
 use nix::libc;
 pub use ring::{Packet, PacketRing};
 use std::cell::Cell;
@@ -49,6 +50,7 @@ static OPS: driver::eth_dev_ops = driver::eth_dev_ops {
 pub struct Rings {
     pub rx: Vec<PacketRing>,
     pub tx: Vec<PacketRing>,
+    interrupt_mode: InterruptMode,
     rss: RwLock<rss::Rss>,
 }
 
@@ -236,6 +238,18 @@ impl RingPort {
         rx_pool: &Arc<MemPool>,
         tx_pool: Option<&Arc<MemPool>>,
     ) -> dpdk_net::Result<Self> {
+        Self::new_with_interrupt_mode(name, queues, size, rx_pool, tx_pool, InterruptMode::Mask)
+    }
+
+    /// Select how the mock PMD acknowledges RX if the application enables interrupts.
+    pub fn new_with_interrupt_mode(
+        name: &str,
+        queues: u16,
+        size: u32,
+        rx_pool: &Arc<MemPool>,
+        tx_pool: Option<&Arc<MemPool>>,
+        interrupt_mode: InterruptMode,
+    ) -> dpdk_net::Result<Self> {
         if queues == 0 || queues > rss::RETA_SIZE {
             return Err(format!("Expected 1..={} mock queues", rss::RETA_SIZE).into());
         }
@@ -247,6 +261,7 @@ impl RingPort {
         let rings = Arc::new(Rings {
             rx: make("rx", rx_pool)?,
             tx: make("tx", tx_pool.unwrap_or(rx_pool))?,
+            interrupt_mode,
             rss: RwLock::default(),
         });
         let name = CString::new(format!("net_mock_{name}"))?;

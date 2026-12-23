@@ -245,8 +245,8 @@ data NIC, and Linux 7.0.0-44 on the peer:
 The [TCP RSS tools and instructions](../../tests/e2e/tcp-rss/README.md) describe
 building the Rust client, running the Linux peer, collecting native logs, and
 verifying on-link, routed and fault cases. They are manual tools, not CI steps.
-The `test-utils` feature admits `net_mock` for software RSS and RX interrupt
-tests. It must not be used to bypass native qualification.
+The `test-utils` feature admits `net_mock` for software RSS tests. It must
+not be used to bypass native qualification.
 
 ## Prior Art
 
