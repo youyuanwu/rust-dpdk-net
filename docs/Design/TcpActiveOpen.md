@@ -10,10 +10,11 @@ Single-queue connects and multi-queue listeners retain their existing behavior.
 
 Native qualification covers DPDK 23.11.7 `net_virtio` with QEMU 8.2.2 in-process
 RSS (`mq=on,rss=on,hash=on`, vhost disabled), two queues, and an independent Linux
-peer. Other PMDs remain unsupported. Backend identity and stable configuration
+peer. Applications supply their own profiles for other qualified deployments.
+Backend identity and stable configuration
 are deployment contracts: runtime checks validate the PMD and effective RSS shape,
 not the hypervisor's identity. Other versions/queue counts need deployment
-qualification; this is not physical-NIC acceptance.
+qualification.
 
 The design follows implemented AF_XDP and F-Stack approaches: select a
 nonconflicting source port whose **reply tuple** reaches the initiating worker.
@@ -79,9 +80,19 @@ configuration changes or ongoing protection for existing connections.
 
 ## API and Integration
 
-Implemented APIs:
+Pass an explicit `RssProfile` to `DpdkApp::tcp_active_open_rss(profile)` or
+`TcpRssPolicy::query(port, address, queues, profile)`. For the qualified QEMU
+setup use `RssProfile::new(c"net_virtio")`. There is no built-in PMD allowlist.
+The driver name must match exactly on every readback.
 
-- `DpdkApp::tcp_active_open_rss()`: disabled by default; prepares the qualified
+Use `RssProfile::new(driver).with_validator(...)` to enforce additional
+deployment constraints, such as a particular RETA layout or matching hash
+settings on a paired device. The callback receives `&RssSnapshot` at startup
+and before each connect, including when the primary device is unchanged.
+It can reject settings but cannot substitute a key or table. It must not
+re-enter the policy or change the port configuration.
+
+- `DpdkApp::tcp_active_open_rss(profile)`: disabled by default; prepares the qualified
   policy and one shared `TcpPortRegistry` before worker launch.
 - `Reactor::new_with_tcp_ports(...)` and `with_tcp_rss(policy)`: low-level group
   construction. Validate port/address/queue identity and configure once, before
@@ -185,7 +196,7 @@ Keep existing typed errors and add only placement-specific distinctions:
 | Explicit port already reserved | `AddrInUse` |
 | Explicit port selects another queue | `WrongQueue`, mapped to `AddrNotAvailable` |
 | No eligible unused ephemeral port | `NoEphemeralPorts` |
-| RSS/queue query failure | `Device(Errno)`, preserving the cause |
+| RSS/queue query or profile validation failure | `Device(Errno)`, preserving the cause |
 | Effective configuration changed | `RssChanged`, mapped to `Unsupported` |
 | smoltcp setup failure | Existing `InvalidState` / `Unaddressable`, with rollback |
 
@@ -245,8 +256,8 @@ data NIC, and Linux 7.0.0-44 on the peer:
 The [TCP RSS tools and instructions](../../tests/e2e/tcp-rss/README.md) describe
 building the Rust client, running the Linux peer, collecting native logs, and
 verifying on-link, routed and fault cases. They are manual tools, not CI steps.
-The `test-utils` feature admits `net_mock` for software RSS tests. It must
-not be used to bypass native qualification.
+Software RSS tests select `RssProfile::new(c"net_mock")` explicitly. They
+do not replace native qualification.
 
 ## Prior Art
 

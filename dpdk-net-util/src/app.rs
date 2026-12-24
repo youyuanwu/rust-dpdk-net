@@ -11,7 +11,7 @@ mod network;
 mod runner;
 mod worker;
 
-pub use dpdk_net::runtime::PollMode;
+pub use dpdk_net::runtime::{PollMode, RssProfile};
 
 /// RX queue expected to receive wire ARP replies. Does not configure NIC steering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,8 +54,9 @@ pub struct DpdkApp {
     mbufs_per_queue: u32,
     rx_desc: u16,
     tx_desc: u16,
-    tcp_active_open_rss: bool,
-    udp_client_rss: bool,
+    tcp_active_open_rss: Option<RssProfile>,
+    enable_time: bool,
+    udp_client_rss: Option<RssProfile>,
     poll_mode: PollMode,
     arp_queue: ArpQueue,
 }
@@ -76,8 +77,9 @@ impl DpdkApp {
             mbufs_per_queue: 8192,
             rx_desc: 1024,
             tx_desc: 1024,
-            tcp_active_open_rss: false,
-            udp_client_rss: false,
+            tcp_active_open_rss: None,
+            enable_time: false,
+            udp_client_rss: None,
             poll_mode: PollMode::Busy,
             arp_queue: ArpQueue::First,
         }
@@ -128,24 +130,31 @@ impl DpdkApp {
         self
     }
 
-    /// Opt in to IPv4 TCP active opens on the qualified QEMU/virtio RSS profile.
+    /// Opt in to IPv4 TCP active opens with a caller-qualified RSS profile.
     ///
-    /// Requires QEMU in-process RSS, no overriding receive rules, and stable
+    /// Requires ordinary Toeplitz RSS, no overriding receive rules, and stable
     /// configuration. Unsupported/unreadable profiles fail before worker launch.
     /// Single-queue operation needs no RSS policy and keeps its existing behavior.
-    pub fn tcp_active_open_rss(mut self) -> Self {
-        self.tcp_active_open_rss = true;
+    pub fn tcp_active_open_rss(mut self, profile: RssProfile) -> Self {
+        self.tcp_active_open_rss = Some(profile);
         self
     }
 
-    /// Opt in to fixed-peer IPv4 UDP clients on the QEMU/virtio RSS profile.
+    /// Enable Tokio timers for application tasks on busy-polling workers.
+    /// Interrupt and adaptive workers already have timers enabled.
+    pub fn enable_time(mut self) -> Self {
+        self.enable_time = true;
+        self
+    }
+
+    /// Opt in to fixed-peer IPv4 UDP clients with a caller-qualified RSS profile.
     ///
-    /// Independent of TCP RSS. Requires in-process RSS, no overriding receive
+    /// Independent of TCP RSS. Requires ordinary Toeplitz RSS, no overriding receive
     /// rules, and stable configuration. Unsupported/unreadable profiles fail
     /// before workers start. Existing unrestricted UDP binds do not gain
     /// client reply-placement guarantees; use `UdpSocket::connect`.
-    pub fn udp_client_rss(mut self) -> Self {
-        self.udp_client_rss = true;
+    pub fn udp_client_rss(mut self, profile: RssProfile) -> Self {
+        self.udp_client_rss = Some(profile);
         self
     }
 

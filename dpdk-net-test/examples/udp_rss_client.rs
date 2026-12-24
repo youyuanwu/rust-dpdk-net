@@ -3,7 +3,7 @@
 use dpdk_net::api::rte::eal::EalBuilder;
 use dpdk_net::api::rte::eth::EthDev;
 use dpdk_net::socket::{MAX_UDP_DATAGRAM_SIZE, UdpSocket};
-use dpdk_net_util::DpdkApp;
+use dpdk_net_util::{DpdkApp, RssProfile};
 use smoltcp::wire::{IpEndpoint, Ipv4Address};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -81,8 +81,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ip(Ipv4Address::new(10, 0, 1, 4))
             .gateway(Ipv4Address::new(10, 0, 1, 6))
             .mbufs_per_queue(1024)
-            .tcp_active_open_rss()
-            .udp_client_rss()
+            .tcp_active_open_rss(RssProfile::new(c"net_virtio"))
+            .udp_client_rss(RssProfile::new(c"net_virtio"))
             .run(move |ctx| {
                 let entered = entered.clone();
                 let ready = ready.clone();

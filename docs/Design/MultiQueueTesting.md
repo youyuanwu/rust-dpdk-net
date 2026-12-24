@@ -170,8 +170,8 @@ ARP steering when testing a nonzero producer. Unexpected or
 malformed fixture traffic fails the test with an explicit diagnostic rather
 than silently falling back to queue 0.
 
-Tests compare the selected queue to independent reference vectors. The
-`test-utils` feature allows `net_mock` in the RSS policy. RX interrupt
+Tests compare the selected queue to independent reference vectors and
+select `RssProfile::new(c"net_mock")` explicitly. RX interrupt
 registration does not require a driver-name exception.
 
 ### Native Helpers

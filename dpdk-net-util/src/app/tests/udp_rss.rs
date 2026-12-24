@@ -165,7 +165,7 @@ pub(super) fn clients_follow_udp_reverse_tuples(
         .gateway(PEER)
         .mbufs_per_queue(1024)
         .descriptors(128, 128)
-        .udp_client_rss()
+        .udp_client_rss(RssProfile::new(c"net_mock"))
         .poll_mode(mode);
     let worker = move |ctx: WorkerContext| {
         let registered = registered.clone();

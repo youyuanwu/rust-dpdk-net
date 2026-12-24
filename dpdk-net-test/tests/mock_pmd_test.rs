@@ -1,9 +1,12 @@
+use dpdk_net::api::Errno;
 use dpdk_net::api::rte::eth::{EthDev, rss_hf};
 use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
 use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
 use dpdk_net::device::DpdkDevice;
-use dpdk_net::runtime::{Reactor, TcpPortRegistry, TcpRssPolicy, UdpPortRegistry, UdpRssPolicy};
-use dpdk_net::socket::{TcpStream, UdpSocket};
+use dpdk_net::runtime::{
+    Reactor, RssProfile, TcpPortRegistry, TcpRssPolicy, UdpPortRegistry, UdpRssPolicy,
+};
+use dpdk_net::socket::{ConnectError, TcpStream, UdpSocket};
 use dpdk_net_sys::ffi;
 use dpdk_net_test::eal::init_eal;
 use dpdk_net_test::mock::{Packet, RingPort};
@@ -12,6 +15,7 @@ use smoltcp::iface::{Config, Interface};
 use smoltcp::wire::{EthernetAddress, IpCidr, IpEndpoint, Ipv4Address};
 use std::ffi::CStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const LOCAL: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
 const PEER: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
@@ -63,14 +67,45 @@ fn clients_use_effective_reta(port: &RingPort, pool: &Arc<MemPool>) -> dpdk_net:
         std::time::Instant::now().into(),
     );
     iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(LOCAL.into(), 24)).unwrap());
+    assert!(matches!(
+        TcpRssPolicy::query(id, LOCAL, 2, RssProfile::new(c"wrong_driver")),
+        Err(Errno::EOPNOTSUPP)
+    ));
+    let qualified = Arc::new(AtomicBool::new(false));
+    let profile = || {
+        let qualified = qualified.clone();
+        RssProfile::new(c"net_mock").with_validator(move |rss| {
+            assert_eq!(rss.port, id);
+            assert_eq!(&rss.reta[..4], &[1, 1, 0, 1]);
+            if !qualified.load(Ordering::Acquire) {
+                return Err(Errno::EIO);
+            }
+            Ok(())
+        })
+    };
+    assert!(matches!(
+        TcpRssPolicy::query(id, LOCAL, 2, profile()),
+        Err(Errno::EIO)
+    ));
+    qualified.store(true, Ordering::Release);
     let reactor = Reactor::new_with_tcp_ports(device, iface, TcpPortRegistry::new(id, LOCAL, 2)?)?
-        .with_tcp_rss(TcpRssPolicy::query(id, LOCAL, 2)?)?
+        .with_tcp_rss(TcpRssPolicy::query(id, LOCAL, 2, profile())?)?
         .with_udp_ports(UdpPortRegistry::new(id, LOCAL, 2)?)?
-        .with_udp_rss(UdpRssPolicy::query(id, LOCAL, 2)?)?;
+        .with_udp_rss(UdpRssPolicy::query(
+            id,
+            LOCAL,
+            2,
+            RssProfile::new(c"net_mock"),
+        )?)?;
     let handle = reactor.handle();
     // Every tuple hashes to zero, but RETA[0] points to queue one. A policy
     // using hash % queues would reject both active opens on this reactor.
     let _tcp = TcpStream::connect(&handle, PEER.into(), 8080, 50000, 64, 64)?;
+    qualified.store(false, Ordering::Release);
+    let connect = || TcpStream::connect(&handle, PEER.into(), 8080, 50001, 64, 64);
+    assert!(matches!(connect(), Err(ConnectError::Device(Errno::EIO))));
+    qualified.store(true, Ordering::Release);
+    assert!(matches!(connect(), Err(ConnectError::RssChanged)));
     let _udp = UdpSocket::connect(&handle, IpEndpoint::new(PEER.into(), 9000), 1, 1, 64)?;
     handle.abort_sockets();
     Ok(())

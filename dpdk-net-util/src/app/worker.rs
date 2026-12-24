@@ -18,6 +18,7 @@ use tracing::debug;
 pub(super) struct WorkerResources {
     pub(super) lcore: Lcore,
     pub(super) queue: u16,
+    pub(super) enable_time: bool,
     pub(super) arp: Option<ArpFanout>,
     pub(super) fragments: Option<Ipv4FragmentDispatch>,
     pub(super) interrupt: Option<RxRegistration>,
@@ -89,6 +90,8 @@ impl WorkerResources {
         let mut builder = Builder::new_current_thread();
         if self.interrupt.is_some() {
             builder.enable_io().enable_time();
+        } else if self.enable_time {
+            builder.enable_time();
         }
         let runtime = builder.build()?;
         // Runtime drop waits for blocking tasks that may depend on a peer's

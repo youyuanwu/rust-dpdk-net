@@ -44,9 +44,9 @@ Packets that arrive on the wrong queue (due to RSS hash collisions or asymmetric
 ### Multi-Queue TCP Active Opens
 
 Multi-queue active opens require shared TCP ownership and an explicit RSS policy.
-`DpdkApp::tcp_active_open_rss()` supports the qualified QEMU/virtio profile;
-unconfigured or unsupported reactors still return `ConnectError::Unsupported`.
-Other PMDs, IPv6 active-open policies and live connection migration remain
+`DpdkApp::tcp_active_open_rss(profile)` requires a caller-qualified PMD and
+stable steering. Unconfigured reactors still return `ConnectError::Unsupported`.
+IPv6 active-open policies and live connection migration remain
 unsupported. Single-queue behavior is unchanged.
 See [the design and qualification](Design/TcpActiveOpen.md) and
 [#46](https://github.com/youyuanwu/rust-dpdk-net/issues/46).
@@ -54,8 +54,8 @@ See [the design and qualification](Design/TcpActiveOpen.md) and
 ### Multi-Queue UDP Clients
 
 Fixed-peer IPv4 clients use `UdpSocket::connect` with an independent UDP RSS
-policy. `DpdkApp::udp_client_rss()` supports the qualified two-queue QEMU/virtio
-profile and may be combined with TCP RSS. Missing policies and unsupported PMDs
+policy. `DpdkApp::udp_client_rss(profile)` requires a caller-qualified profile
+and may be combined with TCP RSS. Missing policies and mismatched PMDs
 return errors before socket allocation or transmission. Existing unrestricted
 UDP binds remain available but do not guarantee client reply placement.
 Peer changes, IPv6 RSS clients, and fragmented UDP are unsupported. See

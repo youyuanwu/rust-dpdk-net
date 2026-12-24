@@ -54,19 +54,22 @@ impl AppRunner {
             gateway,
             lcores,
             arp_queue,
+            enable_time: app.enable_time,
             // SAFETY: We exclusively own the started port until all registrations
             // have been dropped, including on setup failure or partial launch.
             interrupts: unsafe { app.poll_mode.register_port(device.port())? },
             fragments: None,
-            tcp_rss: if app.tcp_active_open_rss && queues > 1 {
-                Some(TcpRssPolicy::query(port_id, ip, queues)?)
-            } else {
-                None
+            tcp_rss: match app.tcp_active_open_rss {
+                Some(profile) if queues > 1 => {
+                    Some(TcpRssPolicy::query(port_id, ip, queues, profile)?)
+                }
+                _ => None,
             },
-            udp_rss: if app.udp_client_rss && queues > 1 {
-                Some(UdpRssPolicy::query(port_id, ip, queues)?)
-            } else {
-                None
+            udp_rss: match app.udp_client_rss {
+                Some(profile) if queues > 1 => {
+                    Some(UdpRssPolicy::query(port_id, ip, queues, profile)?)
+                }
+                _ => None,
             },
         };
         let (shared, workers) = SharedState::prepare(setup)?;

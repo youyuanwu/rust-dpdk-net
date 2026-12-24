@@ -133,6 +133,7 @@ fn prepare_software_model(
         gateway: PEER,
         lcores: Lcore::all().collect(),
         arp_queue: 0,
+        enable_time: false,
         interrupts: None,
         fragments: Some(FragmentSetup {
             rss,

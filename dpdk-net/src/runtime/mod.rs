@@ -59,5 +59,5 @@ pub use polling::{NetworkPoller, PollMode, RxRegistration};
 pub(crate) use ports::{TcpPortLease, TcpWorkerLease, UdpPortLease, UdpWorkerLease};
 pub use ports::{TcpPortRegistry, UdpPortRegistry};
 pub use reactor::{Reactor, ReactorInner};
-pub use rss::{TcpRssPolicy, UdpRssPolicy};
+pub use rss::{RssProfile, RssSnapshot, TcpRssPolicy, UdpRssPolicy};
 pub use sockets::ReactorHandle;

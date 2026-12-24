@@ -59,6 +59,7 @@ pub(super) struct NetworkSetup {
     pub(super) gateway: Ipv4Address,
     pub(super) lcores: Vec<Lcore>,
     pub(super) arp_queue: u16,
+    pub(super) enable_time: bool,
     pub(super) fragments: Option<FragmentSetup>,
     pub(super) tcp_rss: Option<TcpRssPolicy>,
     pub(super) udp_rss: Option<UdpRssPolicy>,
@@ -132,6 +133,7 @@ impl NetworkSetup {
             .map(|(id, lcore)| WorkerResources {
                 lcore,
                 queue: id as u16,
+                enable_time: self.enable_time,
                 arp: None,
                 fragments: None,
                 interrupt: None,
