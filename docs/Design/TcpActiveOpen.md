@@ -10,8 +10,8 @@ Single-queue connects and multi-queue listeners retain their existing behavior.
 
 Native qualification covers DPDK 23.11.7 `net_virtio` with QEMU 8.2.2 in-process
 RSS (`mq=on,rss=on,hash=on`, vhost disabled), two queues, and an independent Linux
-peer. A separate opt-in profile covers two-queue NetVSC with a MANA VF
-(see below). Other PMDs remain unsupported. Backend identity and stable configuration
+peer. Applications supply their own profiles for other qualified deployments.
+Backend identity and stable configuration
 are deployment contracts: runtime checks validate the PMD and effective RSS shape,
 not the hypervisor's identity. Other versions/queue counts need deployment
 qualification.
@@ -78,32 +78,21 @@ Failures or changed settings invalidate admission across the group and produce
 explicit errors/diagnostics. Rechecking is not an atomic lock against external
 configuration changes or ongoing protection for existing connections.
 
-### Azure NetVSC with a MANA VF
-
-For a dedicated Azure data NIC, use `netvsc_mana_tcp_rss(vf)` with the
-NetVSC port as `eth_dev`, its associated MANA VF port ID as `vf`, and
-`arp_queue(ArpQueue::Last)`. This is a separate IPv4 TCP profile, not a
-relaxation of the virtio allowlist. Do not combine it with UDP RSS.
-
-The two ports must have the same MAC, two RX queues, the standard 40-byte
-Microsoft key, and only the nonfragmented IPv4 TCP hash flag. NetVSC must
-report 128 alternating entries `[0, 1, ...]`. Recheck both ports before each
-open. The MANA PMD has no RETA query: the VF uses ordered receive work queues,
-not a programmable copy of NetVSC's table. Stable VF association and matching
-steering on both paths are deployment requirements, not proven by readback.
-
-On Azure F2als_v7 with DPDK 25.11.3 and Linux 7.0.0-1024-azure, the
-independent Toeplitz calculation matched all 1,751 client ingress packets
-from a Linux TCP peer (17 connections, split 9/8), including SYN-ACKs and
-FINs. Against a DPDK peer, all 1,648 client ingress packets matched across
-16 connections (8/8). Both used the private on-link data subnet and busy
-polling. These checks do not qualify arbitrary queue counts or live VF changes.
-
 ## API and Integration
 
-Implemented APIs:
+Pass an explicit `RssProfile` to `DpdkApp::tcp_active_open_rss(profile)` or
+`TcpRssPolicy::query(port, address, queues, profile)`. For the qualified QEMU
+setup use `RssProfile::new(c"net_virtio")`. There is no built-in PMD allowlist.
+The driver name must match exactly on every readback.
 
-- `DpdkApp::tcp_active_open_rss()`: disabled by default; prepares the qualified
+Use `RssProfile::new(driver).with_validator(...)` to enforce additional
+deployment constraints, such as a particular RETA layout or matching hash
+settings on a paired device. The callback receives `&RssSnapshot` at startup
+and before each connect, including when the primary device is unchanged.
+It can reject settings but cannot substitute a key or table. It must not
+re-enter the policy or change the port configuration.
+
+- `DpdkApp::tcp_active_open_rss(profile)`: disabled by default; prepares the qualified
   policy and one shared `TcpPortRegistry` before worker launch.
 - `Reactor::new_with_tcp_ports(...)` and `with_tcp_rss(policy)`: low-level group
   construction. Validate port/address/queue identity and configure once, before
@@ -207,7 +196,7 @@ Keep existing typed errors and add only placement-specific distinctions:
 | Explicit port already reserved | `AddrInUse` |
 | Explicit port selects another queue | `WrongQueue`, mapped to `AddrNotAvailable` |
 | No eligible unused ephemeral port | `NoEphemeralPorts` |
-| RSS/queue query failure | `Device(Errno)`, preserving the cause |
+| RSS/queue query or profile validation failure | `Device(Errno)`, preserving the cause |
 | Effective configuration changed | `RssChanged`, mapped to `Unsupported` |
 | smoltcp setup failure | Existing `InvalidState` / `Unaddressable`, with rollback |
 
@@ -267,8 +256,8 @@ data NIC, and Linux 7.0.0-44 on the peer:
 The [TCP RSS tools and instructions](../../tests/e2e/tcp-rss/README.md) describe
 building the Rust client, running the Linux peer, collecting native logs, and
 verifying on-link, routed and fault cases. They are manual tools, not CI steps.
-The `test-utils` feature admits `net_mock` for software RSS tests. It must
-not be used to bypass native qualification.
+Software RSS tests select `RssProfile::new(c"net_mock")` explicitly. They
+do not replace native qualification.
 
 ## Prior Art
 

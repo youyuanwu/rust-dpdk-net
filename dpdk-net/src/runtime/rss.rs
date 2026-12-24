@@ -1,9 +1,10 @@
-use crate::api::rte::eth::{EthDev, RSS_KEY_40, rss_hf};
+use crate::api::rte::eth::{EthDev, rss_hf};
 use crate::api::{Errno, Result};
 use crate::device::Ipv4TransportRss;
 use crate::socket::ConnectError;
 use smoltcp::wire::Ipv4Address;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::error;
@@ -21,103 +22,98 @@ pub struct RssPolicy<const FLOW: u64> {
 pub type TcpRssPolicy = RssPolicy<{ rss_hf::NONFRAG_IPV4_TCP }>;
 pub type UdpRssPolicy = RssPolicy<{ rss_hf::NONFRAG_IPV4_UDP }>;
 
+/// Effective device settings passed by reference to a deployment validator.
 #[derive(Clone, PartialEq, Eq)]
-struct Snapshot {
-    driver: Vec<u8>,
-    queues: u16,
-    flags: u64,
-    key: Vec<u8>,
-    reta: Vec<u16>,
+pub struct RssSnapshot {
+    pub port: u16,
+    pub queues: u16,
+    pub flags: u64,
+    pub key: Vec<u8>,
+    pub reta: Vec<u16>,
+}
+
+type Validator = dyn Fn(&RssSnapshot) -> Result<()> + Send + Sync + UnwindSafe + RefUnwindSafe;
+
+/// Caller-qualified PMD and optional additional checks for ordinary Toeplitz RSS.
+/// A matching driver name alone does not establish wire placement.
+pub struct RssProfile {
+    driver: CString,
+    validator: Option<Box<Validator>>,
 }
 
 enum Source {
-    Native,
-    NetvscMana {
-        vf: u16,
-    },
+    Native(RssProfile),
     #[cfg(any(test, feature = "test-utils"))]
     Software,
     #[cfg(test)]
-    Injected(Arc<Mutex<Result<Snapshot>>>),
+    Injected(Arc<Mutex<Result<RssSnapshot>>>),
 }
 
 struct Policy {
-    port: u16,
     address: Ipv4Address,
-    snapshot: Snapshot,
+    snapshot: RssSnapshot,
     rss: Ipv4TransportRss,
     source: Source,
     query: Mutex<()>,
     invalid: AtomicBool,
 }
 
-impl Snapshot {
-    fn read_netvsc_mana(port: u16, vf: u16) -> Result<Self> {
-        let snapshot = Self::read(port)?;
-        let vf = EthDev::new(vf);
-        let info = vf.info()?;
-        if info.driver_name.is_null()
-            || unsafe { CStr::from_ptr(info.driver_name) } != c"net_mana"
-            || info.nb_rx_queues != 2
-            || vf.mac_addr()?.addr_bytes != EthDev::new(port).mac_addr()?.addr_bytes
-        {
-            return Err(Errno::EOPNOTSUPP);
+impl RssProfile {
+    /// Require this exact PMD name at startup and before each connect.
+    pub fn new(driver: &CStr) -> Self {
+        Self {
+            driver: driver.to_owned(),
+            validator: None,
         }
-        let (flags, key) = vf.rss_hash_conf()?;
-        if flags != snapshot.flags || key != snapshot.key {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        Ok(snapshot)
     }
 
-    fn netvsc_mana_mapping(&self) -> Result<Ipv4TransportRss> {
-        // NetVSC reports its own RETA. MANA uses an ordered work queue per
-        // RX queue, repeated by mana_ib; it cannot mirror an arbitrary RETA.
-        if self.driver != b"net_netvsc"
-            || self.queues != 2
-            || self.flags != rss_hf::NONFRAG_IPV4_TCP
-            || self.key != RSS_KEY_40
-            || self.reta.len() != 128
-            || !self
-                .reta
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|pair| *pair == [0, 1])
-        {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        Ipv4TransportRss::new(&self.key, self.reta.clone(), 2)
+    /// Check additional deployment constraints on every readback, including
+    /// startup. Runs synchronously under the policy's query lock on rechecks.
+    /// An error rejects startup or permanently closes admission for this policy.
+    pub fn with_validator(
+        mut self,
+        validate: impl Fn(&RssSnapshot) -> Result<()>
+        + Send
+        + Sync
+        + UnwindSafe
+        + RefUnwindSafe
+        + 'static,
+    ) -> Self {
+        self.validator = Some(Box::new(validate));
+        self
     }
 
-    fn read(port: u16) -> Result<Self> {
+    fn read(&self, port: u16) -> Result<RssSnapshot> {
         let device = EthDev::new(port);
         let info = device.info()?;
-        if info.driver_name.is_null() {
+        // SAFETY: DPDK owns the nul-terminated PMD name for this live port.
+        if info.driver_name.is_null()
+            || unsafe { CStr::from_ptr(info.driver_name) } != self.driver.as_c_str()
+        {
             return Err(Errno::EOPNOTSUPP);
         }
-        let driver = unsafe { CStr::from_ptr(info.driver_name) }
-            .to_bytes()
-            .to_vec();
         let (flags, key) = device.rss_hash_conf()?;
-        Ok(Self {
-            driver,
+        let snapshot = RssSnapshot {
+            port,
             queues: info.nb_rx_queues,
             flags,
             key,
             reta: device.query_rss_reta()?,
-        })
+        };
+        if let Some(validate) = &self.validator {
+            validate(&snapshot)?;
+        }
+        Ok(snapshot)
     }
+}
 
+impl RssSnapshot {
     fn mapping(&self, queues: u16, flow: u64) -> Result<Ipv4TransportRss> {
         let allowed = rss_hf::NONFRAG_IPV4_TCP
             | rss_hf::NONFRAG_IPV6_TCP
             | rss_hf::NONFRAG_IPV4_UDP
             | rss_hf::NONFRAG_IPV6_UDP;
-        let supported = self.driver == b"net_virtio"
-            || (cfg!(feature = "test-utils") && self.driver == b"net_mock");
-        if !supported
-            || self.queues != queues
+        if self.queues != queues
             || self.flags & flow == 0
             || self.flags & !allowed != 0
             || (0..queues).any(|queue| !self.reta.contains(&queue))
@@ -128,45 +124,35 @@ impl Snapshot {
     }
 }
 
-impl TcpRssPolicy {
-    /// Opt in to the two-queue Azure NetVSC + MANA TCP profile. The caller must
-    /// verify the VF pairing and stable, ordinary four-tuple steering. NetVSC
-    /// readback alone cannot establish how the VF distributes packets.
-    pub fn query_netvsc_mana(port: u16, vf: u16, address: Ipv4Address) -> Result<Self> {
-        let snapshot = Snapshot::read_netvsc_mana(port, vf)?;
-        let rss = snapshot.netvsc_mana_mapping()?;
-        Ok(Self::create(
-            port,
-            address,
-            snapshot,
-            rss,
-            Source::NetvscMana { vf },
-        ))
-    }
-}
-
 impl<const FLOW: u64> RssPolicy<FLOW> {
     /// Capture effective RSS after device startup, before any worker sockets exist.
     ///
-    /// Only `net_virtio` with the documented QEMU in-process backend is supported.
-    /// Other PMDs, unreadable settings, incomplete tuples and unreachable queues
-    /// fail explicitly. This method never changes NIC configuration.
-    pub fn query(port: u16, address: Ipv4Address, queues: u16) -> Result<Self> {
-        let snapshot = Snapshot::read(port)?;
+    /// The caller must qualify the backend's steering. The profile can reject
+    /// readback but cannot override the actual key, hash fields or queue table.
+    pub fn query(
+        port: u16,
+        address: Ipv4Address,
+        queues: u16,
+        profile: RssProfile,
+    ) -> Result<Self> {
+        let snapshot = profile.read(port)?;
         let rss = snapshot.mapping(queues, FLOW)?;
-        Ok(Self::create(port, address, snapshot, rss, Source::Native))
+        Ok(Self::create(
+            address,
+            snapshot,
+            rss,
+            Source::Native(profile),
+        ))
     }
 
     fn create(
-        port: u16,
         address: Ipv4Address,
-        snapshot: Snapshot,
+        snapshot: RssSnapshot,
         rss: Ipv4TransportRss,
         source: Source,
     ) -> Self {
         Self {
             inner: Arc::new(Policy {
-                port,
                 address,
                 snapshot,
                 rss,
@@ -189,21 +175,21 @@ impl<const FLOW: u64> RssPolicy<FLOW> {
         reta: Vec<u16>,
         queues: u16,
     ) -> Result<Self> {
-        let snapshot = Snapshot {
-            driver: b"net_virtio".to_vec(),
+        let snapshot = RssSnapshot {
+            port,
             queues,
             flags: FLOW,
             key: key.to_vec(),
             reta,
         };
         let rss = snapshot.mapping(queues, FLOW)?;
-        Ok(Self::create(port, address, snapshot, rss, Source::Software))
+        Ok(Self::create(address, snapshot, rss, Source::Software))
     }
 
     /// Port, local address, and queue count bound to this policy.
     pub fn domain(&self) -> (u16, Ipv4Address, u16) {
         (
-            self.inner.port,
+            self.inner.snapshot.port,
             self.inner.address,
             self.inner.snapshot.queues,
         )
@@ -220,9 +206,9 @@ impl<const FLOW: u64> RssPolicy<FLOW> {
         if self.inner.invalid.load(Ordering::Acquire) {
             return Err(ConnectError::RssChanged);
         }
+        let port = self.inner.snapshot.port;
         let current = match &self.inner.source {
-            Source::Native => Snapshot::read(self.inner.port),
-            Source::NetvscMana { vf } => Snapshot::read_netvsc_mana(self.inner.port, *vf),
+            Source::Native(profile) => profile.read(port),
             #[cfg(any(test, feature = "test-utils"))]
             Source::Software => Ok(self.inner.snapshot.clone()),
             #[cfg(test)]
@@ -234,12 +220,12 @@ impl<const FLOW: u64> RssPolicy<FLOW> {
                 self.inner.invalid.store(true, Ordering::Release);
                 match result {
                     Err(cause) => {
-                        error!(port = self.inner.port, flow = FLOW, error = %cause, "RSS readback failed; closing client admission");
+                        error!(port, flow = FLOW, error = %cause, "RSS readback or validation failed; closing client admission");
                         Err(ConnectError::Device(cause))
                     }
                     Ok(_) => {
                         error!(
-                            port = self.inner.port,
+                            port,
                             flow = FLOW,
                             "RSS configuration changed; closing client admission"
                         );
@@ -254,35 +240,16 @@ impl<const FLOW: u64> RssPolicy<FLOW> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::rte::eth::RSS_KEY_40;
 
-    fn snapshot() -> Snapshot {
-        Snapshot {
-            driver: b"net_virtio".to_vec(),
+    fn snapshot() -> RssSnapshot {
+        RssSnapshot {
+            port: 0,
             queues: 2,
             flags: rss_hf::NONFRAG_IPV4_TCP,
             key: RSS_KEY_40.to_vec(),
             reta: vec![1, 0, 1, 0],
         }
-    }
-
-    #[test]
-    fn netvsc_requires_the_explicit_two_queue_mana_profile() {
-        let mut config = snapshot();
-        config.driver = b"net_netvsc".to_vec();
-        config.reta = [0, 1].repeat(64);
-        assert!(config.mapping(2, rss_hf::NONFRAG_IPV4_TCP).is_err());
-        assert!(config.netvsc_mana_mapping().is_ok());
-        let mut wrong = config.clone();
-        wrong.reta.swap(2, 3);
-        assert!(wrong.netvsc_mana_mapping().is_err());
-        let mut wrong = config.clone();
-        wrong.key[1] ^= 1;
-        assert!(wrong.netvsc_mana_mapping().is_err());
-        let mut wrong = config.clone();
-        wrong.flags |= rss_hf::NONFRAG_IPV4_UDP;
-        assert!(wrong.netvsc_mana_mapping().is_err());
-        config.queues = 4;
-        assert!(config.netvsc_mana_mapping().is_err());
     }
 
     #[test]
@@ -325,7 +292,6 @@ mod tests {
             expected.flags = FLOW;
             let current = Arc::new(Mutex::new(Ok(expected.clone())));
             let policy = RssPolicy::<FLOW>::create(
-                0,
                 Ipv4Address::new(192, 0, 2, 1),
                 expected.clone(),
                 expected.mapping(2, FLOW).unwrap(),

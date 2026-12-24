@@ -11,7 +11,7 @@ mod network;
 mod runner;
 mod worker;
 
-pub use dpdk_net::runtime::PollMode;
+pub use dpdk_net::runtime::{PollMode, RssProfile};
 
 /// RX queue expected to receive wire ARP replies. Does not configure NIC steering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,11 +39,6 @@ impl ArpQueue {
     }
 }
 
-enum TcpRssProfile {
-    Virtio,
-    NetvscMana(u16),
-}
-
 /// Builder for configuring and running a DPDK application.
 ///
 /// `DpdkApp` uses DPDK's native lcore threading model, where:
@@ -59,9 +54,9 @@ pub struct DpdkApp {
     mbufs_per_queue: u32,
     rx_desc: u16,
     tx_desc: u16,
-    tcp_active_open_rss: Option<TcpRssProfile>,
+    tcp_active_open_rss: Option<RssProfile>,
     enable_time: bool,
-    udp_client_rss: bool,
+    udp_client_rss: Option<RssProfile>,
     poll_mode: PollMode,
     arp_queue: ArpQueue,
 }
@@ -84,7 +79,7 @@ impl DpdkApp {
             tx_desc: 1024,
             tcp_active_open_rss: None,
             enable_time: false,
-            udp_client_rss: false,
+            udp_client_rss: None,
             poll_mode: PollMode::Busy,
             arp_queue: ArpQueue::First,
         }
@@ -135,21 +130,13 @@ impl DpdkApp {
         self
     }
 
-    /// Opt in to IPv4 TCP active opens on the qualified QEMU/virtio RSS profile.
+    /// Opt in to IPv4 TCP active opens with a caller-qualified RSS profile.
     ///
-    /// Requires QEMU in-process RSS, no overriding receive rules, and stable
+    /// Requires ordinary Toeplitz RSS, no overriding receive rules, and stable
     /// configuration. Unsupported/unreadable profiles fail before worker launch.
     /// Single-queue operation needs no RSS policy and keeps its existing behavior.
-    pub fn tcp_active_open_rss(mut self) -> Self {
-        self.tcp_active_open_rss = Some(TcpRssProfile::Virtio);
-        self
-    }
-
-    /// Select the two-queue NetVSC/MANA active-open profile for IPv4 TCP.
-    /// Supply the associated MANA VF port ID, not the synthetic NetVSC port.
-    /// Configure ARP placement separately with [`Self::arp_queue`].
-    pub fn netvsc_mana_tcp_rss(mut self, vf: u16) -> Self {
-        self.tcp_active_open_rss = Some(TcpRssProfile::NetvscMana(vf));
+    pub fn tcp_active_open_rss(mut self, profile: RssProfile) -> Self {
+        self.tcp_active_open_rss = Some(profile);
         self
     }
 
@@ -160,14 +147,14 @@ impl DpdkApp {
         self
     }
 
-    /// Opt in to fixed-peer IPv4 UDP clients on the QEMU/virtio RSS profile.
+    /// Opt in to fixed-peer IPv4 UDP clients with a caller-qualified RSS profile.
     ///
-    /// Independent of TCP RSS. Requires in-process RSS, no overriding receive
+    /// Independent of TCP RSS. Requires ordinary Toeplitz RSS, no overriding receive
     /// rules, and stable configuration. Unsupported/unreadable profiles fail
     /// before workers start. Existing unrestricted UDP binds do not gain
     /// client reply-placement guarantees; use `UdpSocket::connect`.
-    pub fn udp_client_rss(mut self) -> Self {
-        self.udp_client_rss = true;
+    pub fn udp_client_rss(mut self, profile: RssProfile) -> Self {
+        self.udp_client_rss = Some(profile);
         self
     }
 

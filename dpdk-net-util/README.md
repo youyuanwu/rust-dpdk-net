@@ -95,12 +95,14 @@ timeout. Await graceful work and drop socket handles before shutdown. Escaped
 handles fail cleanup and retain their entries until dropped. The default Tokio
 runtime has no timer driver.
 
-For multi-queue TCP clients, opt in with `tcp_active_open_rss()` on the qualified
-QEMU/virtio backend; unsupported profiles fail before worker launch.
+For multi-queue TCP clients, pass an explicit profile, for example
+`tcp_active_open_rss(RssProfile::new(c"net_virtio"))` on the qualified
+QEMU/virtio backend. Use `with_validator` for extra deployment checks on
+every readback. Mismatched profiles fail before worker launch.
 See [RSS requirements and qualification](../docs/Design/TcpActiveOpen.md).
 
 For fixed-peer multi-queue UDP clients, independently opt in with
-`udp_client_rss()` on the qualified QEMU/virtio profile. Inside the callback,
+`udp_client_rss(RssProfile::new(c"net_virtio"))` on that backend. Inside the callback,
 use `UdpSocket::connect(&ctx.reactor, peer, 8, 8, 1472)` and its `send`/`recv`
 methods. TCP and UDP policies and port registries are separate, while their
 allocation and RSS machinery is shared. UDP close/drop discard queued datagrams

@@ -46,7 +46,7 @@ fn tcp_app(port: &RingPort) -> DpdkApp {
         .gateway(PEER)
         .mbufs_per_queue(1024)
         .descriptors(128, 128)
-        .tcp_active_open_rss()
+        .tcp_active_open_rss(RssProfile::new(c"net_mock"))
 }
 
 async fn exchange(
@@ -603,7 +603,9 @@ pub(super) fn unsupported_startup_and_worker_panic_fail_closed(
     // Single-queue mock ports advertise no RSS capabilities.
     let mut port = RingPort::new(&name, 1, 128, &pool, Some(&pool))?;
     port.start(&pool)?;
-    assert!(TcpRssPolicy::query(port.dev.port_id(), SERVER, 2).is_err());
+    assert!(
+        TcpRssPolicy::query(port.dev.port_id(), SERVER, 2, RssProfile::new(c"net_mock")).is_err()
+    );
     let called = Arc::new(AtomicBool::new(false));
     let report = called.clone();
     let rejection = std::panic::catch_unwind(|| {
@@ -612,7 +614,7 @@ pub(super) fn unsupported_startup_and_worker_panic_fail_closed(
             .ip(SERVER)
             .gateway(PEER)
             .mbufs_per_queue(64)
-            .tcp_active_open_rss()
+            .tcp_active_open_rss(RssProfile::new(c"net_mock"))
             .run(move |_| {
                 report.store(true, Ordering::Release);
                 async {}

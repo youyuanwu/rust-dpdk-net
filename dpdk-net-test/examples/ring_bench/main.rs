@@ -12,7 +12,7 @@ use dpdk_net::socket::{TcpListener, UdpSocket};
 use dpdk_net_test::eal::{allowed_cpus, init_eal};
 use dpdk_net_test::mock::RingPort;
 use dpdk_net_test::watchdog::Watchdog;
-use dpdk_net_util::{DpdkApp, PollMode, WorkerContext};
+use dpdk_net_util::{DpdkApp, PollMode, RssProfile, WorkerContext};
 use nix::{libc, time::ClockId};
 use serde_json::Value;
 use smoltcp::wire::Ipv4Address;
@@ -240,7 +240,7 @@ fn run_dpdk(args: Args, peer_cpu: Option<usize>) -> Result<Value> {
         .descriptors(128, 128);
     if args.protocol == Protocol::Udp {
         // The default server profile hashes TCP only.
-        app = app.udp_client_rss();
+        app = app.udp_client_rss(RssProfile::new(c"net_mock"));
     }
     let (tx, rx) = mpsc::channel();
     let (stop, done) = watch::channel(());

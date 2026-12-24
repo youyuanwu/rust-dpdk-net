@@ -109,8 +109,9 @@ fails after the port starts or the last callback reference panics on drop,
 
 ## Fixed-Peer UDP Clients
 
-`DpdkApp::udp_client_rss()` independently enables IPv4 UDP full-tuple RSS on the
-qualified QEMU/virtio profile. It can be combined with `tcp_active_open_rss()`.
+`DpdkApp::udp_client_rss(profile)` independently enables IPv4 UDP full-tuple RSS.
+It can be combined with `tcp_active_open_rss(profile)`. Pass an explicit
+`RssProfile::new(c"net_virtio")` to each for the qualified QEMU/virtio setup.
 TCP and UDP policies share snapshot validation and Toeplitz/RETA lookup but are
 different types; enabling TCP does not enable UDP client allocation.
 

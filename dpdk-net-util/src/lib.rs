@@ -67,7 +67,7 @@ pub mod executor;
 pub mod pool;
 mod tokio;
 
-pub use app::{ArpQueue, DpdkApp, PollMode};
+pub use app::{ArpQueue, DpdkApp, PollMode, RssProfile};
 pub use bridge::{BridgeError, BridgeTcpListener, BridgeTcpStream, BridgeWorkers, DpdkBridge};
 pub use client::{ClientConfig, DpdkHttpClient};
 pub use connect::{http1_connect, http2_connect};

@@ -109,6 +109,7 @@ async fn udp_echo(reactor: &ReactorHandle) -> Result<(), Box<dyn std::error::Err
 
 Single-queue clients need no RSS policy. Multi-queue clients require separate
 `UdpPortRegistry` and `UdpRssPolicy` setup via `Reactor::with_udp_ports` and
-`with_udp_rss`, or `DpdkApp::udp_client_rss()`. TCP policies cannot be substituted.
+`with_udp_rss`, or `DpdkApp::udp_client_rss(profile)`. Pass a caller-qualified
+`RssProfile` to `UdpRssPolicy::query` or the app builder. TCP policies cannot be substituted.
 UDP close/drop release ports immediately; packet loss needs application handling.
 See [UDP semantics and native qualification](../docs/Design/App.md#fixed-peer-udp-clients).

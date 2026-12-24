@@ -24,7 +24,8 @@ impl AppDevice {
             .info()
             .expect("Failed to get device info")
             .reta_size;
-        let strict_rss = queues > 1 && (app.tcp_active_open_rss.is_some() || app.udp_client_rss);
+        let strict_rss =
+            queues > 1 && (app.tcp_active_open_rss.is_some() || app.udp_client_rss.is_some());
         if strict_rss && reta_size == 0 {
             if app.tcp_active_open_rss.is_some() {
                 panic!("TCP active opens require a qualified RSS-capable device");
@@ -42,7 +43,7 @@ impl AppDevice {
         // best-effort server RSS, they require a known key and verified policy.
         let eth_conf = if strict_rss {
             let mut flags = rss_hf::NONFRAG_IPV4_TCP;
-            if app.udp_client_rss {
+            if app.udp_client_rss.is_some() {
                 flags |= rss_hf::NONFRAG_IPV4_UDP;
             }
             let mut conf = EthConf::new().rss_with_hash(flags);
