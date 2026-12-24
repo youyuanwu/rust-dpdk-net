@@ -13,6 +13,32 @@ mod worker;
 
 pub use dpdk_net::runtime::PollMode;
 
+/// RX queue expected to receive wire ARP replies. Does not configure NIC steering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArpQueue {
+    /// Queue zero (default).
+    #[default]
+    First,
+    /// Highest configured RX queue ID.
+    Last,
+    /// Explicit RX queue ID, not an EAL lcore ID.
+    Index(u16),
+}
+
+impl ArpQueue {
+    fn resolve(self, queues: u16) -> dpdk_net::Result<u16> {
+        let id = match self {
+            Self::First => 0,
+            Self::Last => queues.checked_sub(1).ok_or("No RX queues for ARP")?,
+            Self::Index(id) => id,
+        };
+        if id >= queues {
+            return Err(format!("ARP queue {id} outside configured RX queues 0..{queues}").into());
+        }
+        Ok(id)
+    }
+}
+
 /// Builder for configuring and running a DPDK application.
 ///
 /// `DpdkApp` uses DPDK's native lcore threading model, where:
@@ -31,6 +57,7 @@ pub struct DpdkApp {
     tcp_active_open_rss: bool,
     udp_client_rss: bool,
     poll_mode: PollMode,
+    arp_queue: ArpQueue,
 }
 
 impl Default for DpdkApp {
@@ -52,6 +79,7 @@ impl DpdkApp {
             tcp_active_open_rss: false,
             udp_client_rss: false,
             poll_mode: PollMode::Busy,
+            arp_queue: ArpQueue::First,
         }
     }
 
@@ -90,6 +118,13 @@ impl DpdkApp {
     /// Interrupt modes require independent RX interrupt vectors on every queue.
     pub fn poll_mode(mut self, mode: PollMode) -> Self {
         self.poll_mode = mode;
+        self
+    }
+
+    /// Select the sole ARP reply producer (default: queue zero).
+    /// Replies on other queues are processed locally but not distributed.
+    pub fn arp_queue(mut self, queue: ArpQueue) -> Self {
+        self.arp_queue = queue;
         self
     }
 
@@ -136,6 +171,7 @@ impl DpdkApp {
     /// - IP address is not set
     /// - Gateway is not set
     /// - No lcores are available
+    /// - The selected ARP queue is outside the configured RX queue range
     /// - Ethernet device configuration fails
     pub fn run<F, Fut>(self, server: F)
     where

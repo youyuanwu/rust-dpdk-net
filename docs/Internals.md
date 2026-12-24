@@ -6,7 +6,7 @@ With TCP RSS (Receive Side Scaling), packets are distributed across queues based
 
 ```
 TCP packets → hashed by (src_ip, dst_ip, src_port, dst_port) → distributed to queues 0..N
-ARP packets → must be delivered to queue 0 by the deployment's steering configuration
+ARP replies → must reach one configured producer queue (default: queue 0)
 ```
 
 ### The Problem
@@ -25,7 +25,7 @@ This causes:
 
 ### The Solution: Bounded Reply Fan-Out
 
-`ArpFanout` creates a preallocated SPSC ring from queue zero to each other
+`ArpFanout` creates a preallocated SPSC ring from the producer to each other
 participating queue. There is no shared IP-to-MAC map or historical snapshot.
 
 ```text
@@ -37,7 +37,7 @@ Wire reply -> queue 0 -> original mbuf -> local smoltcp
 
 ### Receive and Expiry
 
-1. Queue zero recognizes structurally valid Ethernet/IPv4 ARP replies.
+1. The producer recognizes structurally valid Ethernet/IPv4 ARP replies.
 2. It copies the original Ethernet header and ARP body, excluding padding, into
    each recipient's inbox. It does not normalize addresses or headers.
 3. Each worker feeds copies through ordinary smoltcp Ethernet/ARP validation.
@@ -61,24 +61,30 @@ reply requires N-1 bounded, nonblocking pushes; there is no transport allocation
 after setup.
 
 A full inbox drops only that destination's newest copy. Other workers and the
-original queue-zero packet continue normally. Overflow counters and warnings
+original wire packet continue normally. Overflow counters and warnings
 (at power-of-two counts to limit log volume) report loss. A fresh normal ARP
 discovery/reply can recover once the inbox drains; there is no retry queue,
 snapshot replay, or group shutdown on overflow.
 
-Queue zero must keep polling while other workers need discovery or refresh.
+The producer must keep polling while other workers need discovery or refresh.
 Disconnected endpoints are reported; there is no producer replacement or
 automatic worker-group supervision. Queued replies can still drain after
-queue zero stops. Unexpected wire ARP on a nonzero queue is counted and warned,
-then processed locally without redistribution. Queue-zero placement is a
+the producer stops. Wire ARP on any other queue is counted and warned, then
+processed locally without redistribution. Single-queue reply placement is a
 deployment contract, not a universal NIC RSS guarantee.
 
 ### Configuration and Files
 
-Create endpoints with `ArpFanout::new(&queue_ids)` and move each into its matching
-`DpdkDevice::with_arp_fanout(endpoint)` before constructing the interface.
-Queue IDs must be unique and include zero; all devices must belong to the same
-interface/service identity. `DpdkApp` attaches endpoints automatically.
+`DpdkApp` attaches endpoints automatically. Set the
+[ARP ingress queue](Design/App.md#configurable-arp-ingress-queue) with
+`.arp_queue(ArpQueue::Last)` or `.arp_queue(ArpQueue::Index(id))` if replies
+consistently arrive on a queue other than zero. This does not change steering.
+
+For manual setup, create endpoints with `ArpFanout::new(&queue_ids)` (queue
+zero) or `ArpFanout::with_producer(&queue_ids, producer_id)` and move each into
+its matching `DpdkDevice::with_arp_fanout(endpoint)` before constructing the
+interface. Queue IDs must be unique and include the producer; all devices must
+belong to the same interface/service identity.
 
 This replaces the previous `SharedArpCache`/`with_shared_arp_cache` API.
 `DpdkDevice::arp_stats()` exposes queue-local forwarded, received, overflow,

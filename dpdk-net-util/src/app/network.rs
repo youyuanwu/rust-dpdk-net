@@ -58,6 +58,7 @@ pub(super) struct NetworkSetup {
     pub(super) ip: Ipv4Address,
     pub(super) gateway: Ipv4Address,
     pub(super) lcores: Vec<Lcore>,
+    pub(super) arp_queue: u16,
     pub(super) fragments: Option<FragmentSetup>,
     pub(super) tcp_rss: Option<TcpRssPolicy>,
     pub(super) udp_rss: Option<UdpRssPolicy>,
@@ -142,8 +143,9 @@ impl NetworkSetup {
             }
         }
         if num_queues > 1 {
-            info!("Multi-queue mode: distributing ARP replies from queue zero");
-            let endpoints = ArpFanout::new(&(0..queues).collect::<Vec<_>>())?;
+            info!(arp_queue = self.arp_queue, "Distributing ARP replies");
+            let endpoints =
+                ArpFanout::with_producer(&(0..queues).collect::<Vec<_>>(), self.arp_queue)?;
             for (worker, endpoint) in workers.iter_mut().zip(endpoints) {
                 worker.arp = Some(endpoint);
             }

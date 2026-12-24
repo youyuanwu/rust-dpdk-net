@@ -26,13 +26,14 @@ smoltcp uses fixed-size socket buffers configured at socket creation time. This 
 
 Each hardware queue is processed by a single thread. There is no work-stealing between queues, so uneven load distribution can occur if RSS hashing produces an imperfect distribution of connections.
 
-### Queue 0 Dependency for ARP
+### Single ingress queue for ARP replies
 
-Wire ARP must reach queue 0; this is a deployment contract, not a universal RSS
+Wire ARP replies must consistently reach the [configured producer](Design/App.md#configurable-arp-ingress-queue)
+(default: queue 0); this is a deployment contract, not a universal RSS
 guarantee. Other queues receive bounded copies of actual replies through
 `ArpFanout` and keep independent smoltcp neighbor lifetimes. A full inbox drops
 the newest copy with a counter and warning; recovery requires a later reply or
-normal ARP discovery. Queue zero must keep polling, and there is no automatic
+normal ARP discovery. The producer must keep polling, and there is no automatic
 producer replacement. Unexpected wire ARP on another queue is reported and
 processed locally, not redistributed. See [Internals](Internals.md).
 

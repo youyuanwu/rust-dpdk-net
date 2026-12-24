@@ -164,10 +164,11 @@ Multiqueue ports expose a 64-entry RETA. The normal builder programs a
 round-robin table. The PMD supports masked updates and readback and rejects
 entries outside the configured queue range.
 
-ARP goes to queue 0 without hashing, matching the assumption made by the current
-shared ARP implementation. This is a declared model assumption, not a guarantee
-about every physical NIC. Unexpected or malformed fixture traffic fails the test
-with an explicit diagnostic rather than silently falling back to queue 0.
+Queue-zero ARP placement is a fixture default, not a hardware guarantee.
+The [configurable ARP tests](#configurable-arp-tests) bypass only the mock's
+ARP steering when testing a nonzero producer. Unexpected or
+malformed fixture traffic fails the test with an explicit diagnostic rather
+than silently falling back to queue 0.
 
 Tests compare the selected queue to independent reference vectors. The
 `test-utils` feature allows `net_mock` in the RSS policy. RX interrupt
@@ -197,8 +198,9 @@ configure the matching number of queues normally.
 
 The app configures RSS through ethdev and queries the effective settings for
 strict TCP and UDP clients. Both multiqueue TCP echo and UDP client tests cover
-busy, interrupt and adaptive modes. TCP echo runs busy once and both waiting
-modes with each interrupt behavior under one EAL initialization, recreating
+busy, interrupt and adaptive modes. TCP echo runs busy with `First` (also
+`Index(1)` on four queues) and both waiting modes with each interrupt
+behavior under one EAL initialization, recreating
 the ports and pool each time. Every server
 queue must signal an RX eventfd in each waiting mode and none in busy mode.
 Before TCP traffic, each waiting worker pauses its clock. A blocking task
@@ -229,7 +231,7 @@ queue/lcore ID, verified request flow identity and round, and completion through
 thread-safe test channels. The fabric independently checks wire tuples against
 the fixed flow/hash/queue fixtures. Do not share socket state between workers.
 
-The application test runs its first connection on queue 1 with two queues, or
+The default application test runs its first connection on queue 1 with two queues, or
 queue 3 with four, before queue 0 handles any TCP flow. All ARP packets go to
 queue 0. The report requires an ARP request from that initial nonzero queue, a
 peer ARP reply delivered to queue 0, and successful echoes on the initiating
@@ -313,6 +315,32 @@ inbox can hold, then verifies counted loss, network-packet progress, and recover
 on a fresh reply. Ordered replies in one RX burst must leave both stacks using
 the newest wire mapping.
 
+### Configurable ARP tests
+
+The [selectable SPSC producer](App.md#configurable-arp-ingress-queue) has
+these regressions in addition to the queue-zero baseline:
+
+- Select `Last` and deliver replies only to `port.rx[1]` with two queues or
+  `port.rx[3]` with four. Require queue 0 and, with four queues, another
+  nonzero consumer to transmit to the learned MAC without renewed discovery.
+  Repeat MAC replacement, FIFO burst ordering and timed refresh on two queues.
+- Select `Index(1)` with four queues to exercise an interior queue. Reject
+  `Index(4)` before worker launch. With one queue, verify `Last` resolves to
+  queue 0. Check endpoint order with unsorted queue IDs.
+- With `Last` selected on two queues, deliver a reply only to queue 0. Verify
+  local processing, an `unexpected_queue` increment and no copy to queue 1.
+  A subsequent reply on queue 1 must still reach queue 0.
+- In interrupt and adaptive modes, serve the first TCP flow on queue 0
+  with a nonzero producer and require a single ARP discovery. The separate
+  [paused-clock worker test](../../dpdk-net-util/src/app/tests.rs) checks
+  that a copied reply wakes queue 0 without NIC input or a timer.
+
+On Azure NetVSC/MANA, record opcode and RX queue for each wire ARP frame.
+Qualify `Last` only if replies consistently reach the last configured queue
+across repeated runs. A nonzero-queue warning alone does not identify a reply.
+Check two-queue TCP echo for connection retries, VF traffic and clean shutdown
+before lifting the benchmark restriction.
+
 ## Isolation, Failure Handling, and Cleanup
 
 EAL cannot be reinitialized after cleanup within one process. Each multi-queue
@@ -334,7 +362,7 @@ For ordinary development and CI:
   rings, and a small fixed set of flows.
 - Give connection establishment, exchanges, barriers, and process lifetime
   explicit deadlines. An in-source watchdog exits the integration-test binary
-  after 90 seconds for the five TCP echo scenarios and 20 seconds for the
+  after 90 seconds for the TCP echo scenarios and 20 seconds for the
   ring transport test if the scenario or its cleanup hangs. Cancel and join the
   watchdog on normal completion or unwinding.
 - Surface controller errors, worker failures, unexpected ring saturation, and

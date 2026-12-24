@@ -9,7 +9,7 @@ use dpdk_net_sys::ffi;
 use dpdk_net_test::eal::init_eal;
 use dpdk_net_test::ring::{InterruptMode, Packet, RingPort};
 use dpdk_net_test::watchdog::Watchdog;
-use dpdk_net_util::{DpdkApp, PollMode, WorkerContext};
+use dpdk_net_util::{ArpQueue, DpdkApp, PollMode, WorkerContext};
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as NetworkInstant;
@@ -44,7 +44,7 @@ impl Flow {
 }
 
 // Independently calculated four-queue fixtures; two-queue RETA folds queue IDs modulo 2.
-// The first flow uses the highest nonzero queue before queue 0 handles any TCP.
+// The default scenario starts on the highest queue; nonzero ARP producers start with TCP on Q0.
 const FLOWS: [Flow; 8] = [
     Flow {
         port: 50009,
@@ -199,6 +199,7 @@ enum Event {
 #[derive(Debug)]
 struct Report {
     queues: u16,
+    arp_queue: u16,
     lcores: Vec<Option<u32>>,
     echoes: [[bool; ROUNDS]; FLOWS.len()],
     closed: Vec<bool>,
@@ -216,9 +217,10 @@ fn flow_index(port: u16) -> dpdk_net::Result<usize> {
 }
 
 impl Report {
-    fn new(queues: u16) -> Self {
+    fn new(queues: u16, arp_queue: u16) -> Self {
         Self {
             queues,
+            arp_queue,
             lcores: vec![None; usize::from(queues)],
             echoes: [[false; ROUNDS]; FLOWS.len()],
             closed: vec![false; usize::from(queues)],
@@ -280,10 +282,18 @@ impl Report {
         {
             return Err(format!("Incomplete flow/queue coverage: {self:?}").into());
         }
-        let first_queue = FLOWS[0].queue(self.queues);
-        if self.arp_replies == 0 || self.arp_requests[usize::from(first_queue)] == 0 {
+        let first_queue = if self.arp_queue == 0 {
+            self.queues - 1
+        } else {
+            0
+        };
+        if self.arp_replies != 1
+            || self.arp_requests[usize::from(first_queue)] != 1
+            || self.arp_requests.iter().sum::<usize>() != 1
+        {
             return Err(format!(
-                "Queue {first_queue} did not demonstrate ARP resolution through queue 0"
+                "Expected one ARP discovery from queue {first_queue} via queue {}: {self:?}",
+                self.arp_queue
             )
             .into());
         }
@@ -411,6 +421,7 @@ impl Peer {
         pool: Arc<MemPool>,
         events: mpsc::Receiver<Event>,
         queues: u16,
+        arp_queue: u16,
     ) -> dpdk_net::Result<Self> {
         let mut device = DpdkDevice::new(
             RxQueue::new(port.dev.port_id(), 0),
@@ -437,7 +448,7 @@ impl Peer {
             port,
             rss: SoftwareRss::new((0..128).map(|index| index % queues).collect(), queues)?,
             events,
-            report: Report::new(queues),
+            report: Report::new(queues, arp_queue),
         })
     }
 
@@ -458,6 +469,13 @@ impl Peer {
                 }
                 if let Frame::Arp { reply: true } = parse_frame(packet.mbuf.data())? {
                     self.report.arp_replies += 1;
+                }
+                if self.report.arp_queue != 0 {
+                    // Bypass only the mock PMD's fixed queue-zero ARP steering.
+                    self.server.rx[usize::from(self.report.arp_queue)]
+                        .enqueue(packet)
+                        .map_err(|_| "ARP producer RX ring full")?;
+                    continue;
                 }
             }
             let actual = self
@@ -576,7 +594,11 @@ impl Peer {
             let event = self.events.recv_timeout(Duration::from_secs(5))?;
             self.report.record(event)?;
         }
-        for flow in FLOWS {
+        let mut flows = FLOWS;
+        if self.report.arp_queue != 0 {
+            flows.swap(0, 2);
+        }
+        for flow in flows {
             self.exchange(flow)?;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -626,15 +648,37 @@ fn multiqueue_app_tcp_echo() -> dpdk_net::Result<()> {
     let queues = queue_count()?;
     let name = format!("appmq_{}", std::process::id());
     let _eal = init_eal(&name, queues)?;
-    run_tcp_echo(&name, queues, PollMode::Busy, InterruptMode::Mask)?;
-    for interrupts in [InterruptMode::Mask, InterruptMode::Completion] {
+    run_tcp_echo(
+        &name,
+        queues,
+        PollMode::Busy,
+        InterruptMode::Mask,
+        ArpQueue::First,
+        0,
+    )?;
+    if queues == 4 {
+        run_tcp_echo(
+            &name,
+            queues,
+            PollMode::Busy,
+            InterruptMode::Mask,
+            ArpQueue::Index(1),
+            1,
+        )?;
+    }
+    // Exercise both producers within the existing waiting-mode matrix. Each
+    // extra application run would add a full TCP TIME_WAIT to the watchdog.
+    for (interrupts, selection, arp_queue) in [
+        (InterruptMode::Mask, ArpQueue::First, 0),
+        (InterruptMode::Completion, ArpQueue::Last, queues - 1),
+    ] {
         for mode in [
             PollMode::Interrupt,
             PollMode::Adaptive {
                 idle_poll_threshold: NonZeroU32::new(3).unwrap(),
             },
         ] {
-            run_tcp_echo(&name, queues, mode, interrupts)?;
+            run_tcp_echo(&name, queues, mode, interrupts, selection, arp_queue)?;
         }
     }
     Ok(())
@@ -645,8 +689,12 @@ fn run_tcp_echo(
     queues: u16,
     mode: PollMode,
     interrupts: InterruptMode,
+    selection: ArpQueue,
+    arp_queue: u16,
 ) -> dpdk_net::Result<()> {
-    println!("Running TCP/ARP coverage with {queues} queues in {mode:?}, {interrupts:?} PMD");
+    println!(
+        "Running TCP/ARP coverage with {queues} queues, ARP {selection:?}, {mode:?}, {interrupts:?} PMD"
+    );
     let ports_before = EthDev::count_avail();
     let pool = Arc::new(MemPool::create(
         name,
@@ -678,8 +726,8 @@ fn run_tcp_echo(
             std::thread::Builder::new()
                 .name("rss-peer".into())
                 .spawn_scoped(scope, move || {
-                    let result =
-                        Peer::new(server, port, pool, receiver, queues).and_then(Peer::run);
+                    let result = Peer::new(server, port, pool, receiver, queues, arp_queue)
+                        .and_then(Peer::run);
                     let report = result.unwrap_or_else(|error| fail_native_test(error));
                     finish
                         .send(())
@@ -689,6 +737,7 @@ fn run_tcp_echo(
         };
         let app = DpdkApp::new()
             .eth_dev(server.dev.port_id())
+            .arp_queue(selection)
             .poll_mode(mode)
             .ip(SERVER_IP)
             .gateway(PEER_IP)

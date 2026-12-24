@@ -2,7 +2,7 @@
 //!
 //! This module provides:
 //! - [`DpdkDevice`]: A smoltcp `Device` implementation backed by DPDK RX/TX queues
-//! - [`ArpFanout`]: Queue-zero reply distribution without a shared neighbor cache
+//! - [`ArpFanout`]: Single-producer reply distribution without a shared neighbor cache
 //! - [`Ipv4Reassembler`]: Bounded reassembly for explicitly configured devices
 //! - [`Ipv4FragmentDispatch`]: Bounded delivery using an explicit TCP RSS mapping
 //!
@@ -14,9 +14,9 @@
 //!
 //! # Usage Pattern
 //!
-//! 1. Create endpoints with [`ArpFanout::new`] before workers start
+//! 1. Create endpoints with [`ArpFanout::new`] or [`ArpFanout::with_producer`]
 //! 2. Move each endpoint into its matching [`DpdkDevice::with_arp_fanout`]
-//! 3. Keep queue zero polling to distribute new wire replies
+//! 3. Keep the selected producer polling to distribute new wire replies
 //! 4. Check [`DpdkDevice::arp_stats`] for drops and unexpected queue placement
 
 mod arp;

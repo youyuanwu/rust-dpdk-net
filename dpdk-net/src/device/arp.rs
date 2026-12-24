@@ -1,4 +1,4 @@
-//! Bounded distribution of received ARP replies from queue zero.
+//! Bounded distribution of received ARP replies from one configured RX queue.
 
 use super::inbox::{self, Receiver, Sender, TryRecvError, TrySendError};
 use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, EthernetFrame, EthernetProtocol};
@@ -23,27 +23,34 @@ enum Endpoint {
     Receiver(Receiver<[u8; ARP_FRAME_SIZE]>),
 }
 
-/// One queue's endpoint in a queue-zero ARP-reply fan-out.
+/// One queue's endpoint in a single-producer ARP-reply fan-out.
 ///
 /// Each device must use the same local MAC/IP identity. Wire ARP must reach
-/// queue zero; unexpected placement is reported but still processed locally.
+/// the producer; unexpected placement is reported but still processed locally.
 /// Full or disconnected destinations lose only their new copy, with reporting.
 pub struct ArpFanout {
     queue_id: u16,
+    producer_id: u16,
     endpoint: Endpoint,
     stats: ArpStats,
 }
 
 impl ArpFanout {
-    /// Create endpoints in the supplied order, including queue zero exactly once.
+    /// Create endpoints in the supplied order with queue zero as the producer.
     pub fn new(queue_ids: &[u16]) -> crate::Result<Vec<Self>> {
-        let Some(zero) = queue_ids
+        Self::with_producer(queue_ids, 0)
+    }
+
+    /// Create endpoints in the supplied order. The producer must occur exactly
+    /// once among at least two distinct queues. This does not steer NIC traffic.
+    pub fn with_producer(queue_ids: &[u16], producer_id: u16) -> crate::Result<Vec<Self>> {
+        if queue_ids.len() < 2 {
+            return Err("ARP fan-out needs at least two queues".into());
+        }
+        let producer = queue_ids
             .iter()
-            .position(|&id| id == 0)
-            .filter(|_| queue_ids.len() >= 2)
-        else {
-            return Err("ARP fan-out needs at least two queues, including queue zero".into());
-        };
+            .position(|&id| id == producer_id)
+            .ok_or_else(|| format!("Missing ARP producer queue {producer_id}"))?;
         for (index, queue) in queue_ids.iter().enumerate() {
             if queue_ids[..index].contains(queue) {
                 return Err(format!("Duplicate ARP queue ID: {queue}").into());
@@ -53,21 +60,23 @@ impl ArpFanout {
         let mut senders = Vec::with_capacity(queue_ids.len() - 1);
         let mut endpoints = Vec::with_capacity(queue_ids.len());
         for &queue_id in queue_ids {
-            if queue_id == 0 {
+            if queue_id == producer_id {
                 continue;
             }
             let (sender, receiver) = inbox::channel(ARP_INBOX_CAPACITY);
             senders.push((queue_id, sender));
             endpoints.push(Self {
                 queue_id,
+                producer_id,
                 endpoint: Endpoint::Receiver(receiver),
                 stats: ArpStats::default(),
             });
         }
         endpoints.insert(
-            zero,
+            producer,
             Self {
-                queue_id: 0,
+                queue_id: producer_id,
+                producer_id,
                 endpoint: Endpoint::Sender(senders),
                 stats: ArpStats::default(),
             },
@@ -97,18 +106,25 @@ impl ArpFanout {
         if frame.ethertype() != EthernetProtocol::Arp {
             return;
         }
+        let packet = ArpPacket::new_checked(frame.payload());
+        tracing::debug!(
+            queue_id = self.queue_id,
+            operation = ?packet.as_ref().map(|arp| arp.operation()),
+            "Wire ARP received"
+        );
         let Endpoint::Sender(senders) = &mut self.endpoint else {
             self.stats.unexpected_queue += 1;
             if self.stats.unexpected_queue.is_power_of_two() {
                 tracing::warn!(
                     queue_id = self.queue_id,
+                    expected_queue = self.producer_id,
                     count = self.stats.unexpected_queue,
-                    "Wire ARP arrived outside queue zero; processing locally without fan-out"
+                    "Wire ARP arrived outside the producer queue; processing locally without fan-out"
                 );
             }
             return;
         };
-        let Ok(packet) = ArpPacket::new_checked(frame.payload()) else {
+        let Ok(packet) = packet else {
             return;
         };
         if !matches!(
@@ -158,7 +174,8 @@ impl ArpFanout {
                 self.stats.disconnected += 1;
                 tracing::warn!(
                     queue_id = self.queue_id,
-                    "ARP queue zero disconnected; new neighbor resolution needs its return"
+                    producer_id = self.producer_id,
+                    "ARP producer disconnected; new neighbor resolution needs its return"
                 );
                 None
             }
@@ -216,6 +233,28 @@ mod tests {
         }
         assert!(first.receive().is_none());
         assert!(second.receive().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn selected_producer_preserves_queue_order_and_reaches_zero() -> crate::Result<()> {
+        assert!(ArpFanout::with_producer(&[0, 1], 2).is_err());
+        assert!(ArpFanout::with_producer(&[0, 1, 1], 1).is_err());
+        let mut endpoints = ArpFanout::with_producer(&[7, 2, 0], 2)?;
+        assert_eq!(
+            endpoints
+                .iter()
+                .map(ArpFanout::queue_id)
+                .collect::<Vec<_>>(),
+            [7, 2, 0]
+        );
+        endpoints[2].forward(&reply(1));
+        assert_eq!(endpoints[2].stats().unexpected_queue, 1);
+        assert!(endpoints[0].receive().is_none());
+        endpoints[1].forward(&reply(2));
+        assert_eq!(endpoints[0].receive(), Some(reply(2)));
+        assert_eq!(endpoints[2].receive(), Some(reply(2)));
+        assert!(endpoints[1].receive().is_none());
         Ok(())
     }
 

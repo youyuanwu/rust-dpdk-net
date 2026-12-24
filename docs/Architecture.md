@@ -215,6 +215,10 @@ stream.send(&data).await?;
 let n = stream.recv(&mut buf).await?;
 ```
 
+Nagle's algorithm is enabled by default on connected and accepted streams.
+Use `stream.set_nodelay(true)?` for latency-sensitive small writes, or
+`stream.set_nodelay(false)?` to restore the default.
+
 **Waker Integration:** When a socket operation would block, smoltcp registers the waker:
 ```rust
 // In TcpStream::poll_recv()
@@ -394,8 +398,9 @@ Each worker thread is pinned to a specific CPU core for optimal performance:
 
 **Problem:** Each queue has an independent smoltcp interface with its own ARP cache. ARP replies (not matched by TCP RSS) typically all go to queue 0. Other queues never learn the gateway MAC.
 
-**Solution:** `ArpFanout` provides one bounded SPSC inbox per nonzero worker.
-Queue zero copies actual Ethernet/IPv4 ARP replies into those inboxes and still
+**Solution:** `ArpFanout` provides one bounded SPSC inbox per worker other than
+the [configured producer](Design/App.md#configurable-arp-ingress-queue) (default:
+queue zero). The producer copies Ethernet/IPv4 ARP replies into those inboxes and still
 delivers the original packet locally. Each recipient uses ordinary smoltcp
 validation and neighbor expiry; there is no persistent shared mapping database.
 

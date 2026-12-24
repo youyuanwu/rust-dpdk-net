@@ -145,12 +145,57 @@ arbitrary-version qualification. See the [manual tools](../../tests/e2e/tcp-rss/
 
 ## Multi-Queue ARP
 
-`DpdkApp` creates one `ArpFanout` endpoint per queue. Queue zero forwards bounded
-copies of received ARP replies; each worker retains its own smoltcp neighbor
-cache and expiry rules. A full inbox drops only the newest copy with reporting,
-not the worker group. The runner keeps queue zero's reactor alive after its
-callback ends while other workers still need discovery or cleanup. Its application
-tasks and sockets remain active until group shutdown. See [Internals](../Internals.md).
+`DpdkApp` creates one `ArpFanout` endpoint per queue. One worker forwards
+bounded copies of ARP replies; each worker retains its own smoltcp neighbor
+cache and expiry rules. See [Internals](../Internals.md).
+
+### Configurable ARP ingress queue
+
+[Issue #68](https://github.com/youyuanwu/rust-dpdk-net/issues/68) records wire
+ARP on queue 1 with Azure NetVSC/MANA. TCP RSS does not guarantee ARP placement.
+The caller identifies the **one RX queue** expected to receive ARP replies.
+This selects the software fan-out producer; it does not program NIC steering.
+
+```rust
+use dpdk_net_util::{ArpQueue, DpdkApp};
+
+let app = DpdkApp::new().arp_queue(ArpQueue::Last);
+```
+
+The runner resolves the selection before opening the port, using the configured
+RX queue count `N`, not lcore IDs or the NIC's maximum queue count. `First`
+(default) means queue 0, `Last` means `N - 1`, and `Index(id)` selects a
+specific queue. An index outside `0..N` fails startup. With one queue, all
+valid selections resolve to zero and no inbox is allocated.
+
+`ArpFanout::new(&queue_ids)` defaults to queue zero.
+`ArpFanout::with_producer(&queue_ids, producer_id)` takes an RX queue ID
+which must occur exactly once. Both preserve input order even for unsorted
+queue IDs. With four queues and `Last`:
+
+```text
+Wire reply on Q3 -> original mbuf -> Q3 smoltcp
+                 +-> SPSC inbox  -> Q0 smoltcp
+                 +-> SPSC inbox  -> Q1 smoltcp
+                 +-> SPSC inbox  -> Q2 smoltcp
+```
+
+There are `N - 1` [bounded SPSC inboxes](../../dpdk-net/src/device/inbox.rs).
+Only the selected worker forwards valid Ethernet/IPv4 ARP replies in FIFO
+order. Each recipient can buffer 64 inline 42-byte copies. Requests stay local;
+inbox copies are never forwarded. The choice of producer does not change
+per-destination drop reporting, [wakeups](AdaptivePolling.md) or
+[worker lifetime](#shutdown).
+
+On any other queue, wire ARP is processed locally without forwarding. The
+`unexpected_queue` counter increments and rate-limited warnings report both
+expected and actual queue IDs. The producer never switches at runtime.
+Deployments that spread replies across queues remain unsupported.
+
+`Last` is a candidate for the Azure benchmark caller, not a driver default.
+Verify [reply placement on hardware](MultiQueueTesting.md#configurable-arp-tests)
+before enabling multi-queue MANA. This setting does not change
+[IPv4 fragment placement](IpFragmentation.md).
 
 ## Testing with Virtual Devices
 

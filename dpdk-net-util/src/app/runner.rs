@@ -39,6 +39,7 @@ impl AppRunner {
             "No lcores available. Ensure EAL is initialized with -l flag."
         );
 
+        let arp_queue = app.arp_queue.resolve(queues)?;
         let port_id = app.port_id;
         info!(num_lcores = queues, port_id, %ip, %gateway, "DpdkApp starting");
         let device = AppDevice::open(&app, queues);
@@ -52,6 +53,7 @@ impl AppRunner {
             ip,
             gateway,
             lcores,
+            arp_queue,
             // SAFETY: We exclusively own the started port until all registrations
             // have been dropped, including on setup failure or partial launch.
             interrupts: unsafe { app.poll_mode.register_port(device.port())? },
