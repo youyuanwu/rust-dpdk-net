@@ -39,6 +39,11 @@ impl ArpQueue {
     }
 }
 
+enum TcpRssProfile {
+    Virtio,
+    NetvscMana(u16),
+}
+
 /// Builder for configuring and running a DPDK application.
 ///
 /// `DpdkApp` uses DPDK's native lcore threading model, where:
@@ -54,7 +59,8 @@ pub struct DpdkApp {
     mbufs_per_queue: u32,
     rx_desc: u16,
     tx_desc: u16,
-    tcp_active_open_rss: bool,
+    tcp_active_open_rss: Option<TcpRssProfile>,
+    enable_time: bool,
     udp_client_rss: bool,
     poll_mode: PollMode,
     arp_queue: ArpQueue,
@@ -76,7 +82,8 @@ impl DpdkApp {
             mbufs_per_queue: 8192,
             rx_desc: 1024,
             tx_desc: 1024,
-            tcp_active_open_rss: false,
+            tcp_active_open_rss: None,
+            enable_time: false,
             udp_client_rss: false,
             poll_mode: PollMode::Busy,
             arp_queue: ArpQueue::First,
@@ -134,7 +141,22 @@ impl DpdkApp {
     /// configuration. Unsupported/unreadable profiles fail before worker launch.
     /// Single-queue operation needs no RSS policy and keeps its existing behavior.
     pub fn tcp_active_open_rss(mut self) -> Self {
-        self.tcp_active_open_rss = true;
+        self.tcp_active_open_rss = Some(TcpRssProfile::Virtio);
+        self
+    }
+
+    /// Select the two-queue NetVSC/MANA active-open profile for IPv4 TCP.
+    /// Supply the associated MANA VF port ID, not the synthetic NetVSC port.
+    /// Configure ARP placement separately with [`Self::arp_queue`].
+    pub fn netvsc_mana_tcp_rss(mut self, vf: u16) -> Self {
+        self.tcp_active_open_rss = Some(TcpRssProfile::NetvscMana(vf));
+        self
+    }
+
+    /// Enable Tokio timers for application tasks on busy-polling workers.
+    /// Interrupt and adaptive workers already have timers enabled.
+    pub fn enable_time(mut self) -> Self {
+        self.enable_time = true;
         self
     }
 

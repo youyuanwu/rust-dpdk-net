@@ -273,7 +273,7 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
         late_arp: false,
         zero_finished: zero_finished.clone(),
     };
-    let app = tcp_app(&client);
+    let app = tcp_app(&client).enable_time();
     let worker = move |ctx: WorkerContext| {
         let zero_finished = zero_finished.clone();
         let seen_cancel = seen_cancel.clone();
@@ -281,6 +281,7 @@ pub(super) fn rss_clients_follow_reverse_tuple_and_keep_queue_zero_alive() -> dp
         let bridge_workers = bridge_workers.clone();
         let registered = registered.clone();
         async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
             let queue = ctx.queue_id;
             assert_eq!(
                 UdpSocket::connect(

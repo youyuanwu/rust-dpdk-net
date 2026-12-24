@@ -1,10 +1,10 @@
 //! Application lifetime on the EAL main lcore, from port setup through joins.
 
-use super::DpdkApp;
 use super::coordination::Coordination;
 use super::device::AppDevice;
 use super::network::{NetworkSetup, SharedNetwork};
 use super::worker::WorkerResources;
+use super::{DpdkApp, TcpRssProfile};
 use crate::WorkerContext;
 use dpdk_net::api::rte::lcore::Lcore;
 use dpdk_net::runtime::{TcpRssPolicy, UdpRssPolicy};
@@ -40,6 +40,11 @@ impl AppRunner {
         );
 
         let arp_queue = app.arp_queue.resolve(queues)?;
+        if matches!(app.tcp_active_open_rss, Some(TcpRssProfile::NetvscMana(_)))
+            && (queues != 2 || app.udp_client_rss)
+        {
+            return Err("NetVSC/MANA TCP RSS requires two queues and TCP-only RSS".into());
+        }
         let port_id = app.port_id;
         info!(num_lcores = queues, port_id, %ip, %gateway, "DpdkApp starting");
         let device = AppDevice::open(&app, queues);
@@ -54,14 +59,19 @@ impl AppRunner {
             gateway,
             lcores,
             arp_queue,
+            enable_time: app.enable_time,
             // SAFETY: We exclusively own the started port until all registrations
             // have been dropped, including on setup failure or partial launch.
             interrupts: unsafe { app.poll_mode.register_port(device.port())? },
             fragments: None,
-            tcp_rss: if app.tcp_active_open_rss && queues > 1 {
-                Some(TcpRssPolicy::query(port_id, ip, queues)?)
-            } else {
-                None
+            tcp_rss: match app.tcp_active_open_rss {
+                Some(TcpRssProfile::NetvscMana(vf)) => {
+                    Some(TcpRssPolicy::query_netvsc_mana(port_id, vf, ip)?)
+                }
+                Some(TcpRssProfile::Virtio) if queues > 1 => {
+                    Some(TcpRssPolicy::query(port_id, ip, queues)?)
+                }
+                _ => None,
             },
             udp_rss: if app.udp_client_rss && queues > 1 {
                 Some(UdpRssPolicy::query(port_id, ip, queues)?)

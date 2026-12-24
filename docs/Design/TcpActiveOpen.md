@@ -10,10 +10,11 @@ Single-queue connects and multi-queue listeners retain their existing behavior.
 
 Native qualification covers DPDK 23.11.7 `net_virtio` with QEMU 8.2.2 in-process
 RSS (`mq=on,rss=on,hash=on`, vhost disabled), two queues, and an independent Linux
-peer. Other PMDs remain unsupported. Backend identity and stable configuration
+peer. A separate opt-in profile covers two-queue NetVSC with a MANA VF
+(see below). Other PMDs remain unsupported. Backend identity and stable configuration
 are deployment contracts: runtime checks validate the PMD and effective RSS shape,
 not the hypervisor's identity. Other versions/queue counts need deployment
-qualification; this is not physical-NIC acceptance.
+qualification.
 
 The design follows implemented AF_XDP and F-Stack approaches: select a
 nonconflicting source port whose **reply tuple** reaches the initiating worker.
@@ -76,6 +77,27 @@ required by the PMD, separately from the port-reservation lock.
 Failures or changed settings invalidate admission across the group and produce
 explicit errors/diagnostics. Rechecking is not an atomic lock against external
 configuration changes or ongoing protection for existing connections.
+
+### Azure NetVSC with a MANA VF
+
+For a dedicated Azure data NIC, use `netvsc_mana_tcp_rss(vf)` with the
+NetVSC port as `eth_dev`, its associated MANA VF port ID as `vf`, and
+`arp_queue(ArpQueue::Last)`. This is a separate IPv4 TCP profile, not a
+relaxation of the virtio allowlist. Do not combine it with UDP RSS.
+
+The two ports must have the same MAC, two RX queues, the standard 40-byte
+Microsoft key, and only the nonfragmented IPv4 TCP hash flag. NetVSC must
+report 128 alternating entries `[0, 1, ...]`. Recheck both ports before each
+open. The MANA PMD has no RETA query: the VF uses ordered receive work queues,
+not a programmable copy of NetVSC's table. Stable VF association and matching
+steering on both paths are deployment requirements, not proven by readback.
+
+On Azure F2als_v7 with DPDK 25.11.3 and Linux 7.0.0-1024-azure, the
+independent Toeplitz calculation matched all 1,751 client ingress packets
+from a Linux TCP peer (17 connections, split 9/8), including SYN-ACKs and
+FINs. Against a DPDK peer, all 1,648 client ingress packets matched across
+16 connections (8/8). Both used the private on-link data subnet and busy
+polling. These checks do not qualify arbitrary queue counts or live VF changes.
 
 ## API and Integration
 

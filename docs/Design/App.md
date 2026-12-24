@@ -91,9 +91,9 @@ The DPDK axum/tonic serving wrappers now return `Result` and drain active
 connections after their shutdown future completes. Accept failures are terminal
 and returned to the worker instead of retried indefinitely.
 
-The default `DpdkApp` runtime does not enable Tokio's timer driver. Its
-reactor uses its own monotonic clock; using the shared HTTP server's optional
-shutdown deadline requires a timer-enabled Tokio runtime.
+Busy workers use the reactor's monotonic clock without a Tokio timer driver
+by default. Call `DpdkApp::enable_time()` for application deadlines or pacing;
+this does not enable RX interrupts. Waiting modes always enable Tokio timers.
 
 Worker/reactor failure closes the group, cancels application scopes, and reclaims
 abandoned sockets and queued packets with explicit failure reporting. Still-owned

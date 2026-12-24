@@ -24,9 +24,9 @@ impl AppDevice {
             .info()
             .expect("Failed to get device info")
             .reta_size;
-        let strict_rss = queues > 1 && (app.tcp_active_open_rss || app.udp_client_rss);
+        let strict_rss = queues > 1 && (app.tcp_active_open_rss.is_some() || app.udp_client_rss);
         if strict_rss && reta_size == 0 {
-            if app.tcp_active_open_rss {
+            if app.tcp_active_open_rss.is_some() {
                 panic!("TCP active opens require a qualified RSS-capable device");
             }
             panic!("UDP clients require a qualified RSS-capable device");

@@ -44,7 +44,10 @@ Packets that arrive on the wrong queue (due to RSS hash collisions or asymmetric
 ### Multi-Queue TCP Active Opens
 
 Multi-queue active opens require shared TCP ownership and an explicit RSS policy.
-`DpdkApp::tcp_active_open_rss()` supports the qualified QEMU/virtio profile;
+`DpdkApp::tcp_active_open_rss()` supports the qualified QEMU/virtio profile.
+For two-queue Azure NetVSC/MANA use the separate, TCP-only
+`DpdkApp::netvsc_mana_tcp_rss(vf)` profile with `ArpQueue::Last`.
+Both require stable steering;
 unconfigured or unsupported reactors still return `ConnectError::Unsupported`.
 Other PMDs, IPv6 active-open policies and live connection migration remain
 unsupported. Single-queue behavior is unchanged.

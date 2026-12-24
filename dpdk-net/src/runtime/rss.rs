@@ -1,4 +1,4 @@
-use crate::api::rte::eth::{EthDev, rss_hf};
+use crate::api::rte::eth::{EthDev, RSS_KEY_40, rss_hf};
 use crate::api::{Errno, Result};
 use crate::device::Ipv4TransportRss;
 use crate::socket::ConnectError;
@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::error;
 
-/// Immutable reply-placement policy for the qualified QEMU/virtio RSS profile.
+/// Immutable reply-placement policy for a qualified RSS profile.
 ///
-/// The backend must use QEMU in-process, ordinary Toeplitz RSS without overriding
-/// flow rules. Readback cannot establish that deployment contract by itself.
+/// The backend must use ordinary Toeplitz RSS without overriding flow rules.
+/// Readback cannot establish that deployment contract by itself.
 /// Keep device configuration stable for all live and retained closing sockets.
 #[derive(Clone)]
 pub struct RssPolicy<const FLOW: u64> {
@@ -32,6 +32,9 @@ struct Snapshot {
 
 enum Source {
     Native,
+    NetvscMana {
+        vf: u16,
+    },
     #[cfg(any(test, feature = "test-utils"))]
     Software,
     #[cfg(test)]
@@ -49,6 +52,44 @@ struct Policy {
 }
 
 impl Snapshot {
+    fn read_netvsc_mana(port: u16, vf: u16) -> Result<Self> {
+        let snapshot = Self::read(port)?;
+        let vf = EthDev::new(vf);
+        let info = vf.info()?;
+        if info.driver_name.is_null()
+            || unsafe { CStr::from_ptr(info.driver_name) } != c"net_mana"
+            || info.nb_rx_queues != 2
+            || vf.mac_addr()?.addr_bytes != EthDev::new(port).mac_addr()?.addr_bytes
+        {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let (flags, key) = vf.rss_hash_conf()?;
+        if flags != snapshot.flags || key != snapshot.key {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ok(snapshot)
+    }
+
+    fn netvsc_mana_mapping(&self) -> Result<Ipv4TransportRss> {
+        // NetVSC reports its own RETA. MANA uses an ordered work queue per
+        // RX queue, repeated by mana_ib; it cannot mirror an arbitrary RETA.
+        if self.driver != b"net_netvsc"
+            || self.queues != 2
+            || self.flags != rss_hf::NONFRAG_IPV4_TCP
+            || self.key != RSS_KEY_40
+            || self.reta.len() != 128
+            || !self
+                .reta
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| *pair == [0, 1])
+        {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Ipv4TransportRss::new(&self.key, self.reta.clone(), 2)
+    }
+
     fn read(port: u16) -> Result<Self> {
         let device = EthDev::new(port);
         let info = device.info()?;
@@ -84,6 +125,23 @@ impl Snapshot {
             return Err(Errno::EOPNOTSUPP);
         }
         Ipv4TransportRss::new(&self.key, self.reta.clone(), queues)
+    }
+}
+
+impl TcpRssPolicy {
+    /// Opt in to the two-queue Azure NetVSC + MANA TCP profile. The caller must
+    /// verify the VF pairing and stable, ordinary four-tuple steering. NetVSC
+    /// readback alone cannot establish how the VF distributes packets.
+    pub fn query_netvsc_mana(port: u16, vf: u16, address: Ipv4Address) -> Result<Self> {
+        let snapshot = Snapshot::read_netvsc_mana(port, vf)?;
+        let rss = snapshot.netvsc_mana_mapping()?;
+        Ok(Self::create(
+            port,
+            address,
+            snapshot,
+            rss,
+            Source::NetvscMana { vf },
+        ))
     }
 }
 
@@ -164,6 +222,7 @@ impl<const FLOW: u64> RssPolicy<FLOW> {
         }
         let current = match &self.inner.source {
             Source::Native => Snapshot::read(self.inner.port),
+            Source::NetvscMana { vf } => Snapshot::read_netvsc_mana(self.inner.port, *vf),
             #[cfg(any(test, feature = "test-utils"))]
             Source::Software => Ok(self.inner.snapshot.clone()),
             #[cfg(test)]
@@ -195,7 +254,6 @@ impl<const FLOW: u64> RssPolicy<FLOW> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::rte::eth::RSS_KEY_40;
 
     fn snapshot() -> Snapshot {
         Snapshot {
@@ -205,6 +263,26 @@ mod tests {
             key: RSS_KEY_40.to_vec(),
             reta: vec![1, 0, 1, 0],
         }
+    }
+
+    #[test]
+    fn netvsc_requires_the_explicit_two_queue_mana_profile() {
+        let mut config = snapshot();
+        config.driver = b"net_netvsc".to_vec();
+        config.reta = [0, 1].repeat(64);
+        assert!(config.mapping(2, rss_hf::NONFRAG_IPV4_TCP).is_err());
+        assert!(config.netvsc_mana_mapping().is_ok());
+        let mut wrong = config.clone();
+        wrong.reta.swap(2, 3);
+        assert!(wrong.netvsc_mana_mapping().is_err());
+        let mut wrong = config.clone();
+        wrong.key[1] ^= 1;
+        assert!(wrong.netvsc_mana_mapping().is_err());
+        let mut wrong = config.clone();
+        wrong.flags |= rss_hf::NONFRAG_IPV4_UDP;
+        assert!(wrong.netvsc_mana_mapping().is_err());
+        config.queues = 4;
+        assert!(config.netvsc_mana_mapping().is_err());
     }
 
     #[test]
