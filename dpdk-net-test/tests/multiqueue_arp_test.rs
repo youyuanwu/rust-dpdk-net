@@ -98,9 +98,13 @@ struct ArpQueues {
 
 impl ArpQueues {
     fn new(name: &str, pool: &Arc<MemPool>) -> dpdk_net::Result<Self> {
+        Self::with_producer(name, pool, 0)
+    }
+
+    fn with_producer(name: &str, pool: &Arc<MemPool>, producer: u16) -> dpdk_net::Result<Self> {
         let mut port = RingPort::new(name, 2, 64, pool, Some(pool))?;
         port.start(pool)?;
-        let mut endpoints = ArpFanout::new(&[0, 1])?.into_iter();
+        let mut endpoints = ArpFanout::with_producer(&[0, 1], producer)?.into_iter();
         let mut endpoint = |queue| -> dpdk_net::Result<Endpoint> {
             let device = device(&port, queue, pool)
                 .with_arp_fanout(endpoints.next().ok_or("Missing ARP endpoint")?)?;
@@ -136,14 +140,18 @@ impl ArpQueues {
     }
 
     fn probe(&mut self, millis: i64) -> dpdk_net::Result<Vec<u8>> {
-        let handle = self.queues[1].connect(millis)?;
-        self.queues[1].poll(millis);
-        let packet = self.port.tx[1]
+        self.probe_on(1, millis)
+    }
+
+    fn probe_on(&mut self, queue: usize, millis: i64) -> dpdk_net::Result<Vec<u8>> {
+        let handle = self.queues[queue].connect(millis)?;
+        self.queues[queue].poll(millis);
+        let packet = self.port.tx[queue]
             .dequeue()
-            .ok_or("Queue 1 failed to emit TCP or ARP during the probe")?;
+            .ok_or("Missing TCP or ARP during the probe")?;
         let bytes = packet.mbuf.data().to_vec();
         drop(packet);
-        self.queues[1].sockets.remove(handle);
+        self.queues[queue].sockets.remove(handle);
         self.assert_rings_empty();
         Ok(bytes)
     }
@@ -190,7 +198,7 @@ fn assert_syn(bytes: &[u8], mac: EthernetAddress) -> dpdk_net::Result<()> {
         "Expected TCP using the shared mapping, not renewed ARP discovery"
     );
     assert_eq!(ethernet.src_addr(), LOCAL_MAC);
-    assert_eq!(ethernet.dst_addr(), mac, "Queue 1 used a stale peer MAC");
+    assert_eq!(ethernet.dst_addr(), mac, "Probe used a stale peer MAC");
     let ipv4 = Ipv4Packet::new_checked(ethernet.payload())?;
     assert_eq!(ipv4.src_addr(), LOCAL_IP);
     assert_eq!(ipv4.dst_addr(), PEER_IP);
@@ -320,6 +328,39 @@ fn saturation_keeps_network_rx_moving(pool: &Arc<MemPool>) -> dpdk_net::Result<(
     assert_eq!(pool.avail_count(), available);
     queues.learn(pool, NEW_MAC, 1_000)?;
     assert_syn(&queues.probe(1_001)?, NEW_MAC)?;
+    Ok(())
+}
+
+fn nonzero_producer(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    let mut queues = ArpQueues::with_producer("arp_nonzero", pool, 1)?;
+    // A misplaced reply is learned locally, never sent back to the producer.
+    queues.learn(pool, OLD_MAC, 0)?;
+    assert_eq!(
+        queues.queues[0]
+            .device
+            .arp_stats()
+            .unwrap()
+            .unexpected_queue,
+        1
+    );
+    assert_syn(&queues.probe_on(0, 1_000)?, OLD_MAC)?;
+    assert_discovery(&queues.probe_on(1, 1_000)?)?;
+
+    for (millis, replies) in [(2_000, &[OLD_MAC, NEW_MAC][..]), (32_000, &[NEW_MAC][..])] {
+        for &mac in replies {
+            queues.port.rx[1]
+                .enqueue(Packet::new(
+                    pool,
+                    &arp_reply(PEER_IP, mac, LOCAL_IP, LOCAL_MAC),
+                )?)
+                .map_err(|_| "Queue 1 rejected an ARP reply")?;
+        }
+        queues.queues[1].poll(millis);
+        queues.queues[0].poll(millis);
+        assert_syn(&queues.probe_on(0, millis + 1)?, NEW_MAC)?;
+    }
+    assert_syn(&queues.probe_on(0, 63_000)?, NEW_MAC)?;
+    assert_discovery(&queues.probe_on(0, 93_000)?)?;
     Ok(())
 }
 
@@ -501,6 +542,7 @@ fn multiqueue_arp_updates() -> dpdk_net::Result<()> {
     rejected_originals_cannot_become_accepted_copies(&pool)?;
     saturation_keeps_network_rx_moving(&pool)?;
     replies_in_one_burst_keep_wire_order(&pool)?;
+    nonzero_producer(&pool)?;
     assert_eq!(pool.avail_count(), available, "ARP transport leaked mbufs");
     assert_eq!(EthDev::count_avail(), ports_before);
     Ok(())

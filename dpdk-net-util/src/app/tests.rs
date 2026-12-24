@@ -38,6 +38,15 @@ const PEER: Ipv4Address = Ipv4Address::new(10, 77, 0, 2);
 // Independently checked ordinary RSS hashes: bc30a50c, 5cfdd0e7, 95b2800f.
 const FLOWS: [(u16, u16); 3] = [(50000, 0), (50009, 1), (50011, 1)];
 
+#[test]
+fn arp_queue_uses_configured_rx_count() -> dpdk_net::Result<()> {
+    assert_eq!(ArpQueue::Last.resolve(1)?, 0);
+    assert_eq!(ArpQueue::Index(1).resolve(4)?, 1);
+    assert!(ArpQueue::Index(4).resolve(4).is_err());
+    assert!(ArpQueue::Index(1).resolve(1).is_err());
+    Ok(())
+}
+
 fn fail(error: impl std::fmt::Display) -> ! {
     eprintln!("Fragmented application TCP test failed: {error}");
     std::process::exit(1);
@@ -123,6 +132,7 @@ fn prepare_software_model(
         ip: SERVER,
         gateway: PEER,
         lcores: Lcore::all().collect(),
+        arp_queue: 0,
         interrupts: None,
         fragments: Some(FragmentSetup {
             rss,
@@ -508,10 +518,19 @@ fn worker_rearms_after_timer_and_rx_wakes(
     }
 
     let mut setup = prepare_software_model(port, pool.clone(), rss)?;
+    setup.arp_queue = 1;
+    let reply = dpdk_net_test::util::build_arp_reply(
+        setup.mac.0,
+        SERVER.octets(),
+        [2, 0, 0, 0, 0, 2],
+        PEER.octets(),
+    );
     setup.interrupts = unsafe { PollMode::Interrupt.register_port(&port.dev)? };
     let (network, mut workers) = setup.prepare()?;
     let worker = workers.remove(0);
     let reactor = network.create_reactor(worker.queue, worker.arp, worker.fragments);
+    let producer = workers.remove(0);
+    let mut peer = network.create_reactor(producer.queue, producer.arp, producer.fragments);
     Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -548,6 +567,20 @@ fn worker_rearms_after_timer_and_rx_wakes(
                     assert!(port.rx[0].is_empty());
                 }
             }
+            // Queue 0 must wake on the copied reply alone, without RX or a timer.
+            let signal = Arc::new(WakeSignal(tokio::sync::Notify::new()));
+            let waker = Waker::from(signal.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(driver.poll_network(&mut cx)?.is_pending());
+            let start = tokio::time::Instant::now();
+            port.rx[1]
+                .enqueue(Packet::new(pool, &reply)?)
+                .map_err(|_| "ARP producer ring full")?;
+            peer.poll_turn(Instant::from(start.into_std()));
+            timeout(Duration::from_secs(1), signal.0.notified()).await?;
+            assert!(start.elapsed().is_zero(), "Timer masked a missed ARP wake");
+            driver.resume(&mut cx)?;
+            assert!(driver.poll_network(&mut cx)?.is_ready());
             driver.handle().shutdown_sockets();
             let mut cx = Context::from_waker(Waker::noop());
             assert!(driver.poll_network(&mut cx)?.is_ready());
