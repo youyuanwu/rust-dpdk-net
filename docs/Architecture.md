@@ -215,6 +215,10 @@ stream.send(&data).await?;
 let n = stream.recv(&mut buf).await?;
 ```
 
+Nagle's algorithm is enabled by default on connected and accepted streams.
+Use `stream.set_nodelay(true)?` for latency-sensitive small writes, or
+`stream.set_nodelay(false)?` to restore the default.
+
 **Waker Integration:** When a socket operation would block, smoltcp registers the waker:
 ```rust
 // In TcpStream::poll_recv()

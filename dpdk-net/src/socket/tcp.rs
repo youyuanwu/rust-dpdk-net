@@ -238,6 +238,21 @@ impl TcpStream {
         self.handle
     }
 
+    /// Disable Nagle's algorithm when `nodelay` is true, allowing small writes
+    /// while earlier data is unacknowledged. Nagle is enabled by default.
+    pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        let mut inner = self.reactor.borrow_mut();
+        if inner.socket_scope_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "reactor socket scope is closed",
+            ));
+        }
+        let socket = inner.sockets.get_mut::<tcp::Socket>(self.handle);
+        socket.set_nagle_enabled(!nodelay);
+        Ok(())
+    }
+
     /// Check if the stream is connected (in Established state)
     pub fn is_connected(&self) -> bool {
         let inner = self.reactor.borrow();

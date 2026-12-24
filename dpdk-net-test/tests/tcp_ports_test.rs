@@ -180,6 +180,59 @@ fn local_stack(port: &RingPort, pool: &Arc<MemPool>) -> (DpdkDevice, Interface) 
     (device, iface)
 }
 
+async fn nodelay_controls_unacknowledged_writes(
+    port: &RingPort,
+    pool: &Arc<MemPool>,
+) -> dpdk_net::Result<()> {
+    let (device, iface) = local_stack(port, pool);
+    let mut reactor = Reactor::new(device, iface);
+    let handle = reactor.handle();
+    let mut listener = TcpListener::bind(&handle, 8080, 4096, 4096)?;
+    let client = TcpStream::connect(&handle, LOCAL_IP.into(), 8080, 0, 4096, 4096)?;
+    let now = Instant::from(std::time::Instant::now());
+    for _ in 0..16 {
+        reactor.poll_turn(now);
+        while let Some(packet) = port.tx[0].dequeue() {
+            port.rx[0].enqueue(packet).map_err(|_| "Loopback RX full")?;
+        }
+    }
+    assert!(client.is_connected());
+    assert!(
+        listener
+            .states()
+            .contains(&smoltcp::socket::tcp::State::Established)
+    );
+    let server = listener.accept().await?;
+
+    // Stop looping packets back so the first small segment stays unacknowledged.
+    server.send(b"a").await?;
+    reactor.poll_turn(now);
+    assert!(port.tx[0].dequeue().is_some());
+    server.send(b"b").await?;
+    reactor.poll_turn(now);
+    assert!(port.tx[0].is_empty());
+
+    server.set_nodelay(true)?;
+    reactor.poll_turn(now);
+    let packet = port.tx[0]
+        .dequeue()
+        .ok_or("TCP_NODELAY did not release the pending write")?;
+    let frame = EthernetFrame::new_checked(packet.mbuf.data())?;
+    let ip = Ipv4Packet::new_checked(frame.payload())?;
+    assert_eq!(TcpPacket::new_checked(ip.payload())?.payload(), b"b");
+
+    server.set_nodelay(false)?;
+    server.send(b"c").await?;
+    reactor.poll_turn(now);
+    assert!(port.tx[0].is_empty());
+    handle.abort_sockets();
+    assert_eq!(
+        server.set_nodelay(true).unwrap_err().kind(),
+        std::io::ErrorKind::NotConnected
+    );
+    Ok(())
+}
+
 fn either_registry_stops_reactor(port: &RingPort, pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
     for close_tcp in [true, false] {
         let (device, iface) = local_stack(port, pool);
@@ -218,6 +271,8 @@ fn tcp_ports_and_bridge_cancellation() -> dpdk_net::Result<()> {
     let available = pool.avail_count();
     let mut port = RingPort::new(&name, 1, 128, &pool, Some(&pool))?;
     port.start(&pool)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    runtime.block_on(nodelay_controls_unacknowledged_writes(&port, &pool))?;
     either_registry_stops_reactor(&port, &pool)?;
     let (device, iface) = local_stack(&port, &pool);
     port.rx[0]
@@ -229,7 +284,6 @@ fn tcp_ports_and_bridge_cancellation() -> dpdk_net::Result<()> {
 
     let reactor = Reactor::new(device, iface);
     let handle = reactor.handle();
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
         let cancel = Rc::new(Cell::new(false));
