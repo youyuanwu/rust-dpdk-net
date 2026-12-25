@@ -58,6 +58,26 @@ probe alone does not qualify the hardware. Applications must await work rather
 than repeatedly yielding to let workers sleep. See the
 [design and validation plan](../docs/Design/AdaptivePolling.md).
 
+`eth_dev(port_id)` uses the same port for packets and notifications. When
+a stacked PMD forwards interrupt configuration but exposes RX vectors on a
+different port, describe that relationship independently of the polling mode:
+
+```rust,no_run
+use dpdk_net_util::{DeviceProfile, DpdkApp, PollMode};
+
+// SAFETY: The caller has verified that the data port starts the notification
+// port with matching queue IDs and guarantees exclusive use and no hot removal.
+unsafe fn paired_app(data: u16, notifications: u16, mode: PollMode) -> DpdkApp {
+    let device = unsafe { DeviceProfile::new(data).with_rx_interrupt_source(notifications) };
+    DpdkApp::new().eth_dev(device).poll_mode(mode)
+}
+```
+
+The data port owns queue setup, packet I/O and shutdown. Interrupt and
+adaptive modes check the RX queue counts and run the optional
+`DeviceProfile::with_validator` check after startup, before registration.
+Busy polling skips both the check and registration.
+
 Outside `DpdkApp`, use `dpdk_net_util::TokioRuntime` with the core
 `dpdk_net::runtime::NetworkPoller` inside an I/O- and time-enabled Tokio
 runtime. The [adapter](src/tokio.rs) owns a duplicate of the queue's readiness

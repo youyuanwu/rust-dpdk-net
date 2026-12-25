@@ -20,7 +20,8 @@ pub(super) struct AppDevice {
 
 impl AppDevice {
     pub(super) fn open(app: &DpdkApp, queues: u16) -> Self {
-        let reta_size = EthDev::new(app.port_id)
+        let port_id = app.device.port_id();
+        let reta_size = EthDev::new(port_id)
             .info()
             .expect("Failed to get device info")
             .reta_size;
@@ -61,7 +62,7 @@ impl AppDevice {
             EthConf::new()
         };
 
-        let mut builder = EthDevBuilder::new(app.port_id)
+        let mut builder = EthDevBuilder::new(port_id)
             .eth_conf(eth_conf)
             .nb_rx_queues(queues)
             .nb_tx_queues(queues)

@@ -846,9 +846,31 @@ impl EthDevBuilder {
     }
 }
 
-/// Iterate over available port IDs
+/// Iterate over ownerless ports, like `RTE_ETH_FOREACH_DEV`. IDs can have gaps.
 pub fn iter_ports() -> impl Iterator<Item = PortId> {
-    0..EthDev::count_avail()
+    ports_from(|start| {
+        let id =
+            unsafe { ffi::rte_eth_find_next_owned_by(start, u64::from(ffi::RTE_ETH_DEV_NO_OWNER)) };
+        PortId::try_from(id).expect("DPDK returned an out-of-range port ID")
+    })
+}
+
+/// Discover all valid ports, including those owned by another PMD.
+/// Discovery does not grant permission to configure or use an owned port.
+pub fn iter_all_ports() -> impl Iterator<Item = PortId> {
+    ports_from(|start| unsafe { ffi::rte_eth_find_next(start) })
+}
+
+fn ports_from(find: impl Fn(PortId) -> PortId) -> impl Iterator<Item = PortId> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let id = find(start);
+        if u32::from(id) >= ffi::RTE_MAX_ETHPORTS {
+            return None;
+        }
+        start = id + 1;
+        Some(id)
+    })
 }
 
 /// Format MAC address as string

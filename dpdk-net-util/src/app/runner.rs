@@ -40,7 +40,7 @@ impl AppRunner {
         );
 
         let arp_queue = app.arp_queue.resolve(queues)?;
-        let port_id = app.port_id;
+        let port_id = app.device.port_id();
         info!(num_lcores = queues, port_id, %ip, %gateway, "DpdkApp starting");
         let device = AppDevice::open(&app, queues);
         let mac = EthernetAddress(device.port().mac_addr()?.addr_bytes);
@@ -55,9 +55,9 @@ impl AppRunner {
             lcores,
             arp_queue,
             enable_time: app.enable_time,
-            // SAFETY: We exclusively own the started port until all registrations
-            // have been dropped, including on setup failure or partial launch.
-            interrupts: unsafe { app.poll_mode.register_port(device.port())? },
+            // SAFETY: AppDevice owns the started port until all registrations drop.
+            // DeviceProfile requires the same guarantees for a separate source.
+            interrupts: unsafe { app.device.register_interrupts(app.poll_mode)? },
             fragments: None,
             tcp_rss: match app.tcp_active_open_rss {
                 Some(profile) if queues > 1 => {

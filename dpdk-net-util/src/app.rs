@@ -11,7 +11,7 @@ mod network;
 mod runner;
 mod worker;
 
-pub use dpdk_net::runtime::{PollMode, RssProfile};
+pub use dpdk_net::runtime::{DeviceProfile, PollMode, RssProfile};
 
 /// RX queue expected to receive wire ARP replies. Does not configure NIC steering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,7 +48,7 @@ impl ArpQueue {
 ///
 /// See the crate-level examples for EAL initialization and application setup.
 pub struct DpdkApp {
-    port_id: u16,
+    device: DeviceProfile,
     ip_addr: Option<Ipv4Address>,
     gateway: Option<Ipv4Address>,
     mbufs_per_queue: u32,
@@ -71,7 +71,7 @@ impl DpdkApp {
     /// Create a new DpdkApp builder.
     pub fn new() -> Self {
         Self {
-            port_id: 0,
+            device: DeviceProfile::new(0),
             ip_addr: None,
             gateway: None,
             mbufs_per_queue: 8192,
@@ -85,9 +85,9 @@ impl DpdkApp {
         }
     }
 
-    /// Set the DPDK port ID (default: 0).
-    pub fn eth_dev(mut self, port_id: u16) -> Self {
-        self.port_id = port_id;
+    /// Set the DPDK port ID or a [`DeviceProfile`] (default: port 0).
+    pub fn eth_dev(mut self, device: impl Into<DeviceProfile>) -> Self {
+        self.device = device.into();
         self
     }
 
