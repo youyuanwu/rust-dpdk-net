@@ -915,6 +915,7 @@ fn fragments_on_zero_reach_tcp_owner_after_zero_application_returns() -> dpdk_ne
 
     lifecycle::reject_unregistered_caller();
     lifecycle::unlaunched_runner_closes_device(&pool)?;
+    lifecycle::reject_unrelated_interrupt_port(&pool)?;
     lifecycle::callback_drop_closes_device(&pool)?;
     lifecycle::peer_exit_cancels_workers(&pool)?;
     lifecycle::cancel_before_runtime_drop(&server, &pool, rss.clone())?;

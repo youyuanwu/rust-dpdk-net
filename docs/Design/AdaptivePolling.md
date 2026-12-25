@@ -102,8 +102,13 @@ to amortize driver polls; batching must not starve application tasks.
    requested. Roll back only after the first configuration succeeds; a
    rejected first configure must leave an already-running port alone.
 2. After port start and **before launching workers**, the main lcore calls
-   [`PollMode::register_port`](../../dpdk-net/src/runtime/polling.rs). Busy
-   mode skips registration. For waiting modes, the core does not select a
+   [`DeviceProfile::register_interrupts`](../../dpdk-net/src/runtime/device.rs).
+   Busy mode skips registration. Waiting modes default to the packet port.
+   An explicit notification source must have the same RX queue count and
+   one-to-one queue mapping. The caller qualifies the topology and may add
+   a startup validator. The profile calls
+   [`PollMode::register_port`](../../dpdk-net/src/runtime/polling.rs)
+   on the selected source. The core does not select a
    policy by driver name. It collects `rte_eth_dev_rx_intr_ctl_q_get_fd()`
    for every queue. Reject negative or duplicate descriptors before registering
    any queue. Require exclusive use of independent RX vectors. A successful

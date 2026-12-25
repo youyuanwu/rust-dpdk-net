@@ -20,6 +20,14 @@ ID order, or `None` for busy polling. Move each registration to the worker
 that owns the matching queue. Keep the started port exclusively owned and
 EAL alive until all workers have finished.
 
+For separate packet and notification ports, use a
+[`DeviceProfile`](src/runtime/device.rs) and call
+`unsafe { profile.register_interrupts(mode)? }` instead. See the
+[application example](../dpdk-net-util/README.md#rx-polling-modes).
+`api::rte::eth::iter_ports()` enumerates ownerless ports.
+`iter_all_ports()` also discovers ports owned by other PMDs. Neither
+assumes contiguous IDs; discovering an owned port does not transfer ownership.
+
 For a custom executor, implement [Runtime and FdNotifier](src/runtime/notifier.rs)
 or use `dpdk_net_util::TokioRuntime`. The [core poller](src/runtime/polling.rs)
 does not depend on Tokio. Use the same monotonic clock for interface setup,

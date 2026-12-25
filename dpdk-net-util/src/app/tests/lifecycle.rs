@@ -84,6 +84,37 @@ pub(super) fn unlaunched_runner_closes_device(pool: &Arc<MemPool>) -> dpdk_net::
     port.close()
 }
 
+pub(super) fn reject_unrelated_interrupt_port(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    let mut source = RingPort::new("rx_source", 2, 128, pool, None)?;
+    source.start_with_interrupts(pool)?;
+    let before = EthDev::count_avail();
+    let mut data = RingPort::new("rx_data", 2, 128, pool, None)?;
+    // SAFETY: Both fixture ports have two exclusive interrupt queues and
+    // remain live through registration and teardown.
+    let profile = unsafe {
+        DeviceProfile::new(data.dev.port_id()).with_rx_interrupt_source(source.dev.port_id())
+    };
+    let app = DpdkApp::new()
+        .eth_dev(profile.with_validator(|data, source| {
+            if data.mac_addr()?.addr_bytes != source.mac_addr()?.addr_bytes {
+                return Err("Unrelated notification source".into());
+            }
+            Ok(())
+        }))
+        .ip(SERVER)
+        .gateway(PEER)
+        .mbufs_per_queue(1024)
+        .descriptors(128, 128)
+        .poll_mode(PollMode::Interrupt);
+    let Err(error) = AppRunner::new(app) else {
+        panic!("Unrelated RX interrupt port accepted");
+    };
+    assert_eq!(error.to_string(), "Unrelated notification source");
+    assert_eq!(EthDev::count_avail(), before);
+    data.close()?;
+    source.close()
+}
+
 pub(super) fn callback_drop_closes_device(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
     struct PanicOnDrop;
     impl Drop for PanicOnDrop {

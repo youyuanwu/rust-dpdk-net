@@ -45,6 +45,7 @@
 //! }
 //! ```
 
+mod device;
 mod notifier;
 mod polling;
 mod port_allocator;
@@ -54,6 +55,7 @@ mod rss;
 mod sockets;
 
 pub use crate::api::rte::interrupt::RxSource;
+pub use device::DeviceProfile;
 pub use notifier::{FdNotifier, Runtime};
 pub use polling::{NetworkPoller, PollMode, RxRegistration};
 pub(crate) use ports::{TcpPortLease, TcpWorkerLease, UdpPortLease, UdpWorkerLease};

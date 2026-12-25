@@ -1,5 +1,5 @@
 use dpdk_net::api::Errno;
-use dpdk_net::api::rte::eth::{EthDev, rss_hf};
+use dpdk_net::api::rte::eth::{EthDev, iter_all_ports, iter_ports, rss_hf};
 use dpdk_net::api::rte::pktmbuf::{MemPool, MemPoolConfig};
 use dpdk_net::api::rte::queue::{RxQueue, TxQueue};
 use dpdk_net::device::DpdkDevice;
@@ -10,7 +10,7 @@ use dpdk_net::socket::{ConnectError, TcpStream, UdpSocket};
 use dpdk_net_sys::ffi;
 use dpdk_net_test::eal::init_eal;
 use dpdk_net_test::mock::{Packet, RingPort};
-use dpdk_net_util::DpdkApp;
+use dpdk_net_util::{DeviceProfile, DpdkApp, PollMode};
 use smoltcp::iface::{Config, Interface};
 use smoltcp::wire::{EthernetAddress, IpCidr, IpEndpoint, Ipv4Address};
 use std::ffi::CStr;
@@ -49,6 +49,38 @@ fn stale_port_cannot_control_replacement(pool: &Arc<MemPool>) -> dpdk_net::Resul
         .map_err(|_| "RX full")?;
     assert_eq!(RxQueue::new(id, 0).rx_burst::<1>().len(), 1);
     live.close()
+}
+
+fn separate_interrupt_source(pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
+    let mut gap = RingPort::new("gap", 1, 8, pool, None)?;
+    let mut data = RingPort::new("data", 1, 8, pool, None)?;
+    let mut source = RingPort::new("source", 1, 8, pool, None)?;
+    gap.close()?;
+    let ids = [data.dev.port_id(), source.dev.port_id()];
+    assert_eq!(iter_ports().collect::<Vec<_>>(), ids);
+    assert_eq!(iter_all_ports().collect::<Vec<_>>(), ids);
+
+    // Only the notification port has a vector. Registering on the data port
+    // instead would fail, even though the queue counts agree.
+    data.start(pool)?;
+    source.start_with_interrupts(pool)?;
+    // SAFETY: One queue on each fixture, exclusively held until the guards drop.
+    unsafe {
+        let profile = DeviceProfile::new(ids[0]).with_rx_interrupt_source(ids[1]);
+        for mode in [
+            PollMode::Interrupt,
+            PollMode::Adaptive {
+                idle_poll_threshold: 8.try_into()?,
+            },
+        ] {
+            let registrations = profile.register_interrupts(mode)?.unwrap();
+            assert_eq!(registrations.len(), 1);
+        }
+        let busy = profile.with_validator(|_, _| panic!("busy polling queried RX interrupts"));
+        assert!(busy.register_interrupts(PollMode::Busy)?.is_none());
+    }
+    source.close()?;
+    data.close()
 }
 
 fn clients_use_effective_reta(port: &RingPort, pool: &Arc<MemPool>) -> dpdk_net::Result<()> {
@@ -124,6 +156,7 @@ fn mock_driver_dispatches_ethdev_calls() -> dpdk_net::Result<()> {
     )?);
     let before = EthDev::count_avail();
     stale_port_cannot_control_replacement(&pool)?;
+    separate_interrupt_source(&pool)?;
     assert_eq!(EthDev::count_avail(), before);
     for _ in 0..2 {
         let mut port = RingPort::new(&name, 2, 8, &pool, None)?;
