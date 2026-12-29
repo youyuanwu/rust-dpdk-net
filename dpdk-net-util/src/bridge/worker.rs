@@ -35,25 +35,6 @@ const UDP_RX_PACKETS: usize = 256;
 const UDP_TX_PACKETS: usize = 256;
 const UDP_MAX_PACKET_SIZE: usize = 1500;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finished_worker_channels_are_not_selected() {
-        let registry = WorkerRegistry::new();
-        let (zero, zero_rx) = mpsc::channel(1);
-        let (one, one_rx) = mpsc::channel(1);
-        registry.workers.store(Arc::new(vec![zero, one.clone()]));
-        drop(zero_rx);
-        for _ in 0..4 {
-            assert!(registry.select().unwrap().same_channel(&one));
-        }
-        drop(one_rx);
-        assert!(registry.select().is_none());
-    }
-}
-
 /// Shared registry that tracks which lcores are available.
 pub(crate) struct WorkerRegistry {
     /// Registered worker channels, appended to by `spawn()`.
@@ -349,5 +330,24 @@ async fn udp_relay_task(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_worker_channels_are_not_selected() {
+        let registry = WorkerRegistry::new();
+        let (zero, zero_rx) = mpsc::channel(1);
+        let (one, one_rx) = mpsc::channel(1);
+        registry.workers.store(Arc::new(vec![zero, one.clone()]));
+        drop(zero_rx);
+        for _ in 0..4 {
+            assert!(registry.select().unwrap().same_channel(&one));
+        }
+        drop(one_rx);
+        assert!(registry.select().is_none());
     }
 }
