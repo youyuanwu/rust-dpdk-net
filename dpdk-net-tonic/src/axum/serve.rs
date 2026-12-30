@@ -30,7 +30,9 @@ use std::future::Future;
 ///
 /// # Example
 ///
-/// ```ignore
+/// Initialize EAL before starting `DpdkApp`.
+///
+/// ```no_run
 /// use dpdk_net_util::{DpdkApp, WorkerContext};
 /// use dpdk_net_tonic::axum::serve;
 /// use dpdk_net::socket::TcpListener;

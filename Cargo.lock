@@ -546,6 +546,7 @@ dependencies = [
  "nix",
  "rtrb",
  "smoltcp",
+ "tokio",
  "tracing",
 ]
 

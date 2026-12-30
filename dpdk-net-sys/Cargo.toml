@@ -11,9 +11,6 @@ description = "DPDK ffi for dpdk-net"
 keywords = ["dpdk", "ffi", "bindings"]
 include = ["build.rs", "include/**", "src/**", "README.md", "LICENSE"]
 
-[lib]
-doctest = false
-
 [dependencies]
 
 [build-dependencies]

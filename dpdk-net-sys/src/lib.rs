@@ -12,4 +12,5 @@
 //! println!("Available DPDK ports: {ports}");
 //! ```
 
+/// Raw DPDK types, functions and project-specific C wrappers generated from the installed headers.
 pub mod ffi;

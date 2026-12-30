@@ -26,6 +26,7 @@ pub const DEFAULT_MBUF_DATA_ROOM_SIZE: usize = 2048 + DEFAULT_MBUF_HEADROOM;
 /// Maximum packet overhead: Ethernet (14) + IP (20) + TCP with options (60)
 const MAX_PACKET_OVERHEAD: usize = 14 + 20 + 60;
 
+/// A received Ethernet frame lent to smoltcp for one consumption.
 pub struct DpdkRxToken {
     packet: ReceivedPacket,
 }
@@ -137,6 +138,7 @@ impl DpdkDevice {
         Ok(self)
     }
 
+    /// Return this queue's ARP counters if reply sharing is configured.
     pub fn arp_stats(&self) -> Option<ArpStats> {
         self.arp_fanout.as_ref().map(ArpFanout::stats)
     }
@@ -160,12 +162,14 @@ impl DpdkDevice {
         Ok(self)
     }
 
+    /// Snapshot the queue's fragment dispatch counters when dispatch is enabled.
     pub fn ipv4_fragment_stats(&self) -> Option<Ipv4FragmentStats> {
         self.fragments
             .as_ref()
             .map(|ingress| ingress.dispatch.stats())
     }
 
+    /// Snapshot reassembly counters on the queue that owns the fragment table.
     pub fn ipv4_reassembly_stats(&self) -> Option<Ipv4ReassemblyStats> {
         self.fragments.as_ref().and_then(FragmentIngress::stats)
     }
@@ -430,6 +434,7 @@ impl Device for DpdkDevice {
     }
 }
 
+/// Transmit token that obtains packet storage from the device's mbuf pool.
 pub struct DpdkTxTokenWithPool<'a> {
     mempool: &'a MemPool,
     tx_batch: &'a mut ArrayVec<Mbuf, 256>,

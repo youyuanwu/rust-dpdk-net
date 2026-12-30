@@ -1,13 +1,16 @@
+/// System error numbers used by the DPDK wrappers.
 pub type Errno = nix::errno::Errno;
 
 /// Result type alias using nix's Errno for DPDK operations
 pub type Result<T> = std::result::Result<T, Errno>;
 
+/// Read the calling thread's current DPDK error number.
 pub fn rte_errno() -> Errno {
     let num = unsafe { dpdk_net_sys::ffi::rust_get_rte_errno() };
     Errno::from_raw(num)
 }
 
+/// Treat a negative return as failure and read `rte_errno` for the cause.
 pub fn check_rte_success(ret: i32) -> Result<()> {
     if ret < 0 { Err(rte_errno()) } else { Ok(()) }
 }

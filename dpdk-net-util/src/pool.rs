@@ -22,13 +22,14 @@ use crate::error::Error;
 ///
 /// # Examples
 ///
-/// ```ignore
+/// ```no_run
 /// use dpdk_net_util::ConnectionPool;
 /// use dpdk_net::runtime::ReactorHandle;
+/// use smoltcp::wire::IpAddress;
 ///
 /// async fn run(reactor: &ReactorHandle) {
 ///     let mut pool = ConnectionPool::new(reactor.clone());
-///     // Connections are created on first use and reused after.
+///     let conn = pool.connection(IpAddress::v4(10, 0, 0, 1), 8080, 0).await.unwrap();
 /// }
 /// ```
 pub struct ConnectionPool {

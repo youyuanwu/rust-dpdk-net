@@ -78,6 +78,11 @@ jobs:
     - name: Run cargo clippy
       run: cargo clippy --all-targets --all-features -- -D warnings
     
+    - name: Check public API documentation
+      env:
+        RUSTDOCFLAGS: -D warnings -D missing-docs
+      run: cargo doc --locked --workspace --exclude dpdk-net-sys --exclude dpdk-net-test --lib --all-features --no-deps
+
     - name: Run cargo test
       run: cargo test --all -- --nocapture
 

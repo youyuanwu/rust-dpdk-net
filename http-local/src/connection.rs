@@ -21,7 +21,9 @@ use crate::LocalExecutor;
 /// HTTP protocol used by a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpVersion {
+    /// Use an HTTP/1.1 connection.
     Http1,
+    /// Use an HTTP/2 connection with multiplexed streams.
     #[cfg(feature = "http2")]
     Http2,
 }
@@ -29,8 +31,11 @@ pub enum HttpVersion {
 /// An HTTP handshake or request error, independent of transport setup.
 #[derive(Debug)]
 pub enum Error {
+    /// The HTTP handshake failed on the supplied transport.
     Handshake(hyper::Error),
+    /// Hyper could not dispatch the request or receive its response.
     Request(hyper::Error),
+    /// Building the request URI failed.
     InvalidUri(http::Error),
 }
 
@@ -168,6 +173,7 @@ impl Connection {
         .map(|result| result.map_err(Error::Request))
     }
 
+    /// Return the protocol selected when the connection was opened.
     pub fn version(&self) -> HttpVersion {
         match &self.sender {
             ConnectionSender::Http1(_) => HttpVersion::Http1,

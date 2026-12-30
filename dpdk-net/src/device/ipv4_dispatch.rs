@@ -49,10 +49,12 @@ impl Ipv4TransportRss {
         })
     }
 
+    /// Number of RX queues configured for this mapping.
     pub fn queues(&self) -> u16 {
         self.queues
     }
 
+    /// Map an IPv4 source/destination address and port tuple to its receive queue.
     pub fn queue(
         &self,
         source: Ipv4Address,
@@ -70,8 +72,10 @@ impl Ipv4TransportRss {
     }
 }
 
+/// Limits for reassembling IPv4 fragments and dispatching completed TCP frames.
 #[derive(Clone, Copy, Debug)]
 pub struct Ipv4FragmentConfig {
+    /// Limits applied by the reassembly owner on queue zero.
     pub reassembly: Ipv4ReassemblyConfig,
     /// Entries per worker, including worker zero. Must be between 1 and 64.
     pub inbox_capacity: usize,
@@ -79,17 +83,26 @@ pub struct Ipv4FragmentConfig {
     pub max_completed_bytes: usize,
 }
 
+/// Queue-local counts of completed frame delivery and fragment processing failures.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ipv4FragmentStats {
+    /// Completed frames enqueued for another worker.
     pub forwarded: u64,
+    /// Completed frames enqueued for the reassembly worker itself.
     pub local: u64,
+    /// Completed frames dequeued for local processing.
     pub received: u64,
+    /// Completed frames dropped because the destination inbox was full.
     pub overflow: u64,
+    /// Completed frames dropped because the shared allocation budget was exhausted.
     pub byte_limit: u64,
     /// Endpoint abandonment observations, reported once per endpoint.
     pub disconnected: u64,
+    /// Frames dropped because the destination worker disconnected.
     pub disconnected_drops: u64,
+    /// Fragments received outside the designated reassembly queue.
     pub placement_errors: u64,
+    /// Reassembly errors reported by the owner.
     pub rejected: u64,
 }
 
@@ -135,6 +148,7 @@ pub struct Ipv4FragmentDispatch {
 }
 
 impl Ipv4FragmentDispatch {
+    /// Create one endpoint per RSS queue in queue ID order. Queue zero owns reassembly.
     pub fn new(rss: Arc<Ipv4TcpRss>, config: Ipv4FragmentConfig) -> crate::api::Result<Vec<Self>> {
         config.reassembly.validate()?;
         if !(1..=64).contains(&config.inbox_capacity) || config.max_completed_bytes == 0 {
@@ -173,10 +187,12 @@ impl Ipv4FragmentDispatch {
         Ok(endpoints)
     }
 
+    /// Return this endpoint's RX queue ID.
     pub fn queue_id(&self) -> u16 {
         self.queue
     }
 
+    /// Return a snapshot of this endpoint's dispatch counters.
     pub fn stats(&self) -> Ipv4FragmentStats {
         self.stats
     }

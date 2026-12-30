@@ -27,7 +27,9 @@ pub fn serve<'a, I>(incoming: I, routes: Routes) -> Serve<'a, I, Router> {
 /// An invalid gRPC endpoint or a connection with the wrong HTTP protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelError {
+    /// The URI cannot serve as a gRPC request origin.
     InvalidEndpoint(&'static str),
+    /// The supplied connection uses a protocol other than HTTP/2.
     Http2Required,
 }
 
@@ -79,6 +81,7 @@ impl Channel {
         })
     }
 
+    /// Whether the underlying HTTP/2 connection is ready to dispatch a request.
     pub fn is_ready(&self) -> bool {
         self.connection.is_ready()
     }

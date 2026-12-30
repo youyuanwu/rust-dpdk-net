@@ -22,7 +22,9 @@ const MAX_FRAGMENTS: usize = ffi::RUST_IP_FRAG_MAX_FRAG as usize;
 /// Explicit limits for one ingress domain's IPv4/TCP reassembler.
 #[derive(Clone, Copy, Debug)]
 pub struct Ipv4ReassemblyConfig {
+    /// Maximum number of datagrams tracked at once, including invalidated assemblies.
     pub max_datagrams: u32,
+    /// Maximum fragments per datagram, bounded by the DPDK build's fragment limit.
     pub max_fragments: usize,
     /// Maximum complete IPv4 length, including its header.
     pub max_packet_len: usize,
@@ -36,6 +38,7 @@ pub struct Ipv4ReassemblyConfig {
 }
 
 impl Ipv4ReassemblyConfig {
+    /// Check the limits independently of the packet pool and return `EINVAL` if invalid.
     pub fn validate(&self) -> crate::api::Result<()> {
         if self.max_datagrams == 0
             || self
@@ -65,29 +68,45 @@ impl Ipv4ReassemblyConfig {
     }
 }
 
+/// Admission, completion and expiry counters for one reassembly table.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ipv4ReassemblyStats {
     /// Fragments handed to DPDK, not proof that its table retained them.
     pub accepted: u64,
+    /// Fragment submissions that returned an error.
     pub rejected: u64,
+    /// Datagrams successfully assembled into complete Ethernet frames.
     pub completed: u64,
     /// Expired admission records, including invalidated assemblies.
     pub expired: u64,
 }
 
+/// Reason a fragment or an assembly could not be processed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ipv4ReassemblyError {
+    /// The fragment is not an exclusively owned direct mbuf from the configured pool.
     InvalidBuffer,
+    /// An IPv4 fragment has malformed headers, lengths or offsets.
     InvalidFragment,
+    /// The packet is not fragmented IPv4/TCP without IP options.
     UnsupportedFragment,
+    /// The fragment does not target this ingress domain's local addresses.
     WrongDestination,
+    /// The clock moved backwards or the expiry timestamp would overflow.
     InvalidTimestamp,
+    /// The table cannot admit another datagram.
     DatagramLimit,
+    /// The assembly would exceed the fragment count limit.
     FragmentLimit,
+    /// The packet length or retained allocation would exceed its byte budget.
     ByteLimit,
+    /// Keeping the fragment would dip into the pool's reserved mbufs.
     PoolReserve,
+    /// Fragments conflict with each other or the assembly was already invalidated.
     ConflictingFragments,
+    /// Storage for the completed frame could not be allocated.
     AllocationFailed,
+    /// DPDK's reassembly result did not match the tracked fragments.
     EngineFailure,
 }
 
@@ -193,8 +212,10 @@ pub struct Ipv4Reassembler {
 }
 
 impl Ipv4Reassembler {
+    /// Maximum fragments per datagram supported by the installed DPDK headers.
     pub const MAX_FRAGMENTS: usize = MAX_FRAGMENTS;
 
+    /// Allocate a reassembly table for one unicast MAC and IPv4 address using the given pool.
     pub fn new(
         pool: Arc<MemPool>,
         local_mac: EthernetAddress,
@@ -233,10 +254,12 @@ impl Ipv4Reassembler {
         })
     }
 
+    /// Return cumulative counters for this table.
     pub fn stats(&self) -> Ipv4ReassemblyStats {
         self.stats
     }
 
+    /// Count admission records still held, including invalidated assemblies awaiting expiry.
     pub fn pending_datagrams(&self) -> usize {
         self.entries.len()
     }
@@ -247,6 +270,7 @@ impl Ipv4Reassembler {
         Some((first + self.config.timeout_ms).saturating_add(1))
     }
 
+    /// Return the current allocation charge for retained mbufs in bytes.
     pub fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }

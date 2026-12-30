@@ -19,7 +19,9 @@ pub struct PortRegistry<const PROTOCOL: u8> {
     inner: Arc<Shared>,
 }
 
+/// TCP port reservations shared by reactors in one worker group.
 pub type TcpPortRegistry = PortRegistry<6>;
+/// UDP port reservations, independent of the group's TCP ports.
 pub type UdpPortRegistry = PortRegistry<17>;
 pub(crate) type TcpPortLease = PortLease<6>;
 pub(crate) type UdpPortLease = PortLease<17>;
