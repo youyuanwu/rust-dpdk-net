@@ -1,6 +1,7 @@
 # E2E Tests with Ansible
 
-End-to-end tests that run against Azure VMs deployed with the Bicep templates.
+CI tests HTTP echo across two [local KVM guests](#local-kvm-inventory-and-readiness).
+The connectivity playbooks also support Azure VMs deployed with the Bicep templates.
 
 For manual multi-queue TCP and fixed-peer UDP RSS qualification in an isolated local VM lab, see
 [tcp-rss/](tcp-rss/README.md). Those Python tools are not currently wired into CI.
@@ -33,22 +34,8 @@ pip install ansible
 ./tests/e2e/run_tests.sh playbooks/hello_world.yml
 ./tests/e2e/run_tests.sh playbooks/test_connectivity.yml
 
-# HTTP server tests with different backends
-./tests/e2e/run_tests.sh playbooks/http_server_test.yml                         # DPDK mode (default)
-./tests/e2e/run_tests.sh playbooks/http_server_test.yml -e server_mode=tokio       # Tokio multi-threaded
-./tests/e2e/run_tests.sh playbooks/http_server_test.yml -e server_mode=tokio-local # Tokio thread-per-core
-./tests/e2e/run_tests.sh playbooks/http_server_test.yml -e server_mode=kimojio     # Kimojio (io_uring)
-
 # Direct ansible-playbook usage (from tests/e2e directory)
 cd tests/e2e && ansible-playbook playbooks/hello_world.yml -v
-
-
-# Run full test for all modes
-./tests/e2e/run_all_modes.sh
-
-# Generate md.
-python3 tests/e2e/generate_benchmark_report.py
-cp build/benchmarks/BENCHMARK_COMPARISON.md docs/Bench/Bench-Temp.md
 ```
 
 ## Playbooks
@@ -57,6 +44,8 @@ cp build/benchmarks/BENCHMARK_COMPARISON.md docs/Bench/Bench-Temp.md
 |----------|-------------|
 | `hello_world.yml` | Basic connectivity, OS info |
 | `test_connectivity.yml` | Private network ping between VMs |
+| `setup_dpdk.yml` | Install DPDK on VM1 and bind the local guest's data NIC to VFIO |
+| `http_server_test.yml` | KVM only: verify HTTP echo from VM2 using kernel TCP |
 
 ## Dynamic Inventory
 
@@ -81,9 +70,15 @@ network-online. It does not wait for a DHCP server on the data network.
 After both guests finish booting, CI reuses one validated JSON inventory for
 connectivity, DPDK setup, and HTTP tests.
 
-To use the same readiness check manually:
+VM1 runs the [HTTP echo example](../../dpdk-net-test/examples/dpdk_http_echo.rs)
+on two DPDK queues. VM2 uses the kernel TCP stack via Ansible's `uri` module
+to check HTTP 200 and three distinct echoed POST bodies. Only VM1 needs DPDK.
+The playbook stops the transient service after the test, including on failure.
+
+To run the same test with the [local VMs](../infra-local/README.md) running:
 
 ```sh
+cargo build --locked --release -p dpdk-net-test --example dpdk_http_echo
 export LIBVIRT_DEFAULT_URI=qemu:///system
 export E2E_INVENTORY="$(mktemp --suffix=.json)"
 python3 tests/e2e/inventory_local.py --wait-ready --timeout 600 > "$E2E_INVENTORY" &&
@@ -96,8 +91,7 @@ unset E2E_INVENTORY
 The JSON snapshot uses Ansible's static inventory format, including host variables.
 Without `E2E_INVENTORY`, each `--local` invocation snapshots and validates the
 current MAC-based inventory before passing it to Ansible. DPDK setup enforces the
-expected package version; HTTP tests check both binaries' shared libraries before
-launch.
+expected package version.
 
 Run the readiness regressions without libvirt or VMs:
 
