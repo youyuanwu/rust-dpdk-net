@@ -4,8 +4,6 @@ members = [
   "dpdk-net", "dpdk-net-util", "dpdk-net-tonic", "dpdk-net-quinn", "dpdk-net-sys",
   "dpdk-net-test",
   "http-local",
-  "tests/dpdk-bench-client",
-  "tests/dpdk-bench-server",
 ]
 package.edition = "2024"
 package.authors = [ "youyuanwu@outlook.com" ]
@@ -34,8 +32,6 @@ hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 socket2 = { version = "0.6", features = ["all"] }
-httparse = "1.10"
-kimojio = { version = "0.21", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls-pki-types = "1"
 

@@ -81,35 +81,7 @@ jobs:
     - name: Run cargo test
       run: cargo test --all -- --nocapture
 
-  release:
-    runs-on: ubuntu-26.04
-    steps:
-    - uses: actions/checkout@v7
-
-    - name: Install Rust toolchain
-      uses: actions-rust-lang/setup-rust-toolchain@v2
-
-    - uses: taiki-e/install-action@protoc
-
-    - name: Install Ubuntu DPDK
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libdpdk-dev libjitterentropy3-dev pkgconf libclang-dev
-
-    - name: Build release binaries
-      run: cargo build --release --bin dpdk-bench-server --bin dpdk-bench-client
-
-    - name: Upload bench binaries artifact
-      uses: actions/upload-artifact@v7
-      with:
-        name: bench-binaries
-        path: |
-          target/release/dpdk-bench-server
-          target/release/dpdk-bench-client
-        if-no-files-found: error
-
   e2e:
-    # No 'needs: build' - runs in parallel, waits for artifacts via polling
     runs-on: ubuntu-26.04
     steps:
     - uses: actions/checkout@v7
@@ -117,10 +89,16 @@ jobs:
     - name: Test local VM readiness helpers
       run: python3 -m unittest discover -s tests/e2e -p 'test_inventory_local.py' -v
 
-    - name: Install libvirt and QEMU
+    - name: Install Rust toolchain
+      uses: actions-rust-lang/setup-rust-toolchain@v2
+
+    - uses: taiki-e/install-action@protoc
+
+    - name: Install DPDK, libvirt and QEMU
       run: |
         sudo apt-get update
         sudo apt-get install -y \
+          libdpdk-dev libjitterentropy3-dev pkgconf libclang-dev \
           qemu-system-x86 libvirt-daemon-system libvirt-clients \
           libvirt-dev bridge-utils virtinst qemu-utils \
           cloud-image-utils ansible jq
@@ -187,6 +165,9 @@ jobs:
       env:
         LIBVIRT_DEFAULT_URI: "qemu:///system"
 
+    - name: Build DPDK HTTP echo server while VMs boot
+      run: cargo build --locked --release -p dpdk-net-test --example dpdk_http_echo
+
     - name: Wait for both VMs to finish booting
       run: |
         inventory="$RUNNER_TEMP/e2e-inventory.json"
@@ -201,51 +182,13 @@ jobs:
       env:
         LIBVIRT_DEFAULT_URI: "qemu:///system"
 
-    - name: Wait for build artifacts to be ready
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        echo "Waiting for build artifacts to be ready..."
-        for i in {1..120}; do
-          ARTIFACTS=$(gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts --jq '.artifacts[].name' 2>/dev/null || echo "")
-          if echo "$ARTIFACTS" | grep -q "bench-binaries"; then
-            echo "Bench binaries are ready!"
-            exit 0
-          fi
-
-          # Check if the release job failed
-          JOBS=$(gh api repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs --jq '.jobs[] | select(.name == "release") | .name + "=" + (.conclusion // "pending")' 2>/dev/null || echo "")
-          if echo "$JOBS" | grep -qE '=(failure|cancelled)'; then
-            echo "A required job failed or was cancelled!"
-            echo "$JOBS"
-            exit 1
-          fi
-
-          echo "Attempt $i/120: Waiting for artifacts... (found: $ARTIFACTS)"
-          sleep 10
-        done
-        echo "Timeout waiting for artifacts"
-        exit 1
-
-    - name: Download bench binaries artifact
-      uses: actions/download-artifact@v8
-      with:
-        name: bench-binaries
-        path: target/release/
-
-    - name: List downloaded artifacts
-      run: |
-        echo "=== Bench binaries ==="
-        ls -la target/release/dpdk-bench-*
-        chmod +x target/release/dpdk-bench-*
-
-    - name: Setup DPDK on VMs
+    - name: Set up DPDK on VM1
       run: |
         ./tests/e2e/run_tests.sh --local playbooks/setup_dpdk.yml
       env:
         LIBVIRT_DEFAULT_URI: "qemu:///system"
 
-    - name: Run HTTP server test (DPDK mode)
+    - name: Verify HTTP echo from VM2
       run: |
         ./tests/e2e/run_tests.sh --local playbooks/http_server_test.yml
       env:

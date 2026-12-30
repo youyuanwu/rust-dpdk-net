@@ -15,7 +15,9 @@ High-level async TCP/IP networking for Rust using [DPDK](https://github.com/DPDK
 
 This enables building network applications (HTTP servers, proxies, etc.) that bypass the kernel network stack entirely, achieving lower latency and higher throughput.
 
-[Benchmarks](docs/Bench/Benchmark.md) shows 2X throughput and half latency than tokio server. 
+In the [net-bench](https://github.com/youyuanwu/net-bench) 64-byte echo test on Azure MANA,
+`dpdk-adaptive` reached [8,762,291 echoes/s](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/azure-mana-f2als-v7/current/peak-throughput.md#best-confirmed-loads),
+**23.96x** the independently tuned kernel TCP peak.
 
 ## Architecture
 
@@ -81,7 +83,7 @@ This enables building network applications (HTTP servers, proxies, etc.) that by
 - [Local HTTP](http-local/README.md) - Transport-neutral `!Send` HTTP clients and servers
 - [Architecture](docs/Architecture.md) - Crate structure and implementation details
 - [Design](docs/Design/) - Design docs for DpdkApp, Axum, Tonic, HTTP Client
-- [Benchmarks](docs/Bench/Benchmark.md) - Local DPDK ring vs. Tokio loopback and Azure performance comparisons
+- [Benchmarks](docs/Bench/Benchmark.md) - Local ring tests and archived Azure HTTP results
 - [Limitations](docs/Limitations.md) - Known limitations and constraints
 
 ## Requirements

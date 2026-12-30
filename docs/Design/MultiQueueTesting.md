@@ -50,7 +50,7 @@ A separate integration gate will validate actual RSS configuration through virti
   single-queue virtual device. Multiple sockets are not multiple RX queues.
 - [Local VM infrastructure](../../tests/infra-local/README.md) already exists,
   and its [HTTP test](../../tests/e2e/playbooks/http_server_test.yml) uses
-  `--hw-queues 2` with in-QEMU RSS as a smoke test.
+  two DPDK queues with in-QEMU RSS as a smoke test.
 
 The remaining coverage gap is effective RSS configuration and distribution
 through a real RSS-capable PMD.
@@ -417,7 +417,7 @@ rather than building another VM framework.
 
 The existing VM HTTP E2E is configured to run its server with two queues.
 The server's data NIC enables QEMU's in-process RSS while retaining KVM CPU
-acceleration. Existing HTTP and benchmark requests provide smoke coverage;
+acceleration. HTTP echo requests from the second VM provide smoke coverage;
 the test does not assert exact RSS settings, queue coverage, or flow placement.
 
 ### Optional RSS Configuration Gate

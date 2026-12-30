@@ -11,16 +11,13 @@ arrayvec.workspace = true
 nix = { workspace = true, features = ["event", "net", "sched"] }
 dpdk-net.workspace = true
 dpdk-net-sys.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "net", "signal", "time", "io-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "net", "time", "io-util"] }
 tokio-util.workspace = true
 tracing.workspace = true
 hyper = { workspace = true }
 http-local.workspace = true
 http-body-util.workspace = true
 hyper-util.workspace = true
-socket2.workspace = true
-httparse.workspace = true
-kimojio.workspace = true
 
 [build-dependencies]
 bindgen.workspace = true
@@ -33,6 +30,7 @@ clap.workspace = true
 hdrhistogram = "7"
 nix = { workspace = true, features = ["time"] }
 serde_json = "1"
+socket2.workspace = true
 dpdk-net = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

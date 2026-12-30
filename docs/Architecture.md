@@ -140,7 +140,7 @@ Testing infrastructure and example servers.
 | [dpdk_test.rs](../dpdk-net-test/src/dpdk_test.rs) | `DpdkTestContext` / `create_test_context()` - Test harness for virtual devices |
 | [app/echo_server.rs](../dpdk-net-test/src/app/echo_server.rs) | TCP echo server implementation |
 | [app/http_server.rs](../dpdk-net-test/src/app/http_server.rs) | HTTP/1.1 and HTTP/2 servers using hyper |
-| [app/tokio_server.rs](../dpdk-net-test/src/app/tokio_server.rs) | Standard tokio HTTP servers for benchmarking comparison |
+| [dpdk_http_echo.rs](../dpdk-net-test/examples/dpdk_http_echo.rs) | Two-queue HTTP echo server for cross-VM CI |
 
 ---
 
