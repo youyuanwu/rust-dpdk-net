@@ -16,14 +16,14 @@ use dpdk_net::runtime::ReactorHandle;
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```no_run
 /// use dpdk_net_util::WorkerContext;
 /// use dpdk_net::socket::TcpListener;
 ///
 /// async fn my_server(ctx: WorkerContext) {
-///     // Create a server listener
-///     let listener = TcpListener::bind(&ctx.reactor, 8080, 4096, 4096).unwrap();
-///     // ... serve requests
+///     let mut listener = TcpListener::bind(&ctx.reactor, 8080, 4096, 4096).unwrap();
+///     let stream = listener.accept().await.unwrap();
+///     stream.close().await.unwrap();
 /// }
 /// ```
 pub struct WorkerContext {

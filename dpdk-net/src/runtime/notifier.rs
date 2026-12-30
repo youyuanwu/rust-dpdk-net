@@ -8,7 +8,9 @@ use std::time::Instant;
 /// Readiness and timers for one worker. Registration must not spawn a task
 /// or take ownership of the queue's original descriptor.
 pub trait Runtime {
+    /// Worker-local source of descriptor readiness notifications.
     type Notifier: FdNotifier;
+    /// Cancellable future that becomes ready at a monotonic deadline.
     type Timer: Future<Output = ()>;
 
     /// The monotonic clock used by `sleep_until`. Executors with a virtual

@@ -18,7 +18,10 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! With Tokio, drive the reactor and its sockets on the same `LocalSet`.
+//! This example accepts one connection and stops polling after it closes.
+//!
+//! ```no_run
 //! use dpdk_net::device::DpdkDevice;
 //! use dpdk_net::runtime::Reactor;
 //! use dpdk_net::socket::TcpListener;
@@ -26,21 +29,22 @@
 //! use std::cell::Cell;
 //! use std::rc::Rc;
 //! use tokio::runtime::Builder;
+//! use tokio::task::LocalSet;
 //!
 //! fn example(device: DpdkDevice, iface: Interface) {
-//!     let rt = Builder::new_current_thread().enable_all().build().unwrap();
+//!     let rt = Builder::new_current_thread().build().unwrap();
 //!
-//!     rt.block_on(async {
+//!     LocalSet::new().block_on(&rt, async {
 //!         let reactor = Reactor::new(device, iface);
 //!         let handle = reactor.handle();
 //!         let cancel = Rc::new(Cell::new(false));
+//!         let mut listener = TcpListener::bind(&handle, 8080, 4096, 4096).unwrap();
+//!         let progress = tokio::task::spawn_local(reactor.run(cancel.clone()));
 //!
-//!         // Spawn the reactor polling task
-//!         tokio::task::spawn_local(async move {
-//!             reactor.run(cancel).await;
-//!         });
-//!
-//!         // Use handle with socket types...
+//!         let stream = listener.accept().await.unwrap();
+//!         stream.close().await.unwrap();
+//!         cancel.set(true);
+//!         progress.await.unwrap();
 //!     });
 //! }
 //! ```

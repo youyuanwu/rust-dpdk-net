@@ -19,16 +19,23 @@ pub struct RssPolicy<const FLOW: u64> {
     inner: Arc<Policy>,
 }
 
+/// Reply queue selection for non-fragmented IPv4 TCP flows.
 pub type TcpRssPolicy = RssPolicy<{ rss_hf::NONFRAG_IPV4_TCP }>;
+/// Reply queue selection for non-fragmented IPv4 UDP flows.
 pub type UdpRssPolicy = RssPolicy<{ rss_hf::NONFRAG_IPV4_UDP }>;
 
 /// Effective device settings passed by reference to a deployment validator.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RssSnapshot {
+    /// DPDK port whose effective RSS configuration was read.
     pub port: u16,
+    /// Number of configured receive queues.
     pub queues: u16,
+    /// Enabled RSS hash types reported by the device.
     pub flags: u64,
+    /// Toeplitz hash key in device byte order.
     pub key: Vec<u8>,
+    /// Redirection table mapping hash buckets to RX queue IDs.
     pub reta: Vec<u16>,
 }
 

@@ -1,44 +1,45 @@
-//! OS Thread TCP Bridge.
+//! TCP and UDP bridges for OS threads.
 //!
-//! Allows non-DPDK OS threads to use TCP streams that are transparently
-//! proxied through DPDK lcore workers. The bridge worker runs as a
-//! `spawn_local` task on each lcore, owning the real `TcpStream` (!Send),
-//! and relays data through `tokio::sync::mpsc` channels which are `Send`.
+//! Each lcore runs a local bridge worker. Native sockets stay on their
+//! owning lcore; other threads use channels to exchange data with them.
 //!
 //! # Usage
 //!
-//! ```ignore
+//! Initialize EAL with one lcore for this example. Keep the application
+//! callback alive until the client finishes, then join the client thread.
+//!
+//! ```no_run
 //! use dpdk_net_util::{DpdkApp, DpdkBridge};
 //! use smoltcp::wire::{IpAddress, Ipv4Address};
+//! use tokio_util::sync::CancellationToken;
 //!
-//! // 1. Create the bridge pair before run() blocks
 //! let (bridge, bridge_workers) = DpdkBridge::pair();
+//! let done = CancellationToken::new();
+//! let guard = done.clone().drop_guard();
 //!
-//! // 2. Hand bridge handle to OS threads
-//! let handle = bridge.clone();
-//! std::thread::spawn(move || {
-//!     let rt = tokio::runtime::Runtime::new().unwrap();
+//! let client = std::thread::spawn(move || {
+//!     let _guard = guard;
+//!     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
 //!     rt.block_on(async {
-//!         handle.wait_ready().await;
-//!         let stream = handle.connect(IpAddress::v4(10,0,0,2), 8080).await.unwrap();
-//!         // use stream with futures_io::AsyncRead + AsyncWrite
+//!         bridge.wait_ready().await;
+//!         let stream = bridge.connect(IpAddress::v4(10, 0, 0, 2), 8080).await.unwrap();
+//!         // Use the stream with futures_io::AsyncRead + AsyncWrite here.
+//!         drop(stream);
 //!     });
 //! });
 //!
-//! // 3. Pass workers into run() closure
 //! DpdkApp::new()
 //!     .ip(Ipv4Address::new(10, 0, 0, 10))
 //!     .gateway(Ipv4Address::new(10, 0, 0, 1))
 //!     .run(move |ctx| {
-//!         let workers = bridge_workers.clone();
-//!         async move {
-//!             workers.spawn(&ctx.reactor);
-//!             // ... normal server code
-//!         }
+//!         bridge_workers.spawn(&ctx.reactor);
+//!         done.clone().cancelled_owned()
 //!     });
+//! client.join().unwrap();
 //! ```
 
 mod command;
+/// Failures reported when handing work to a bridge worker or opening a socket.
 pub mod error;
 mod handle;
 mod listener;

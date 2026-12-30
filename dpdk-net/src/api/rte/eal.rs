@@ -20,27 +20,27 @@ pub enum EalOption {
     NoHuge,
     /// Don't scan PCI bus (--no-pci)
     NoPci,
-    /// Add a virtual device (--vdev=<device>)
+    /// Add a virtual device (`--vdev=<device>`)
     Vdev(String),
     /// Core mask in hex (e.g., "0xf" for cores 0-3)
     CoreMask(String),
     /// Core list (e.g., "0-3" or "0,2,4")
     CoreList(String),
-    /// Number of memory channels (-n <num>)
+    /// Number of memory channels (`-n <num>`)
     MemoryChannels(u32),
-    /// Process type (--proc-type=<type>)
+    /// Process type (`--proc-type=<type>`)
     ProcessType(ProcessType),
-    /// File prefix for multi-process (--file-prefix=<prefix>)
+    /// File prefix for multi-process (`--file-prefix=<prefix>`)
     FilePrefix(String),
-    /// Memory per socket in MB (--socket-mem=<amounts>)
+    /// Memory per socket in MB (`--socket-mem=<amounts>`)
     SocketMem(String),
-    /// Log level (--log-level=<level>)
+    /// Log level (`--log-level=<level>`)
     LogLevel(LogLevel),
     /// In-memory mode, no persistent files (--in-memory)
     InMemory,
-    /// Base virtual address (--base-virtaddr=<addr>)
+    /// Base virtual address (`--base-virtaddr=<addr>`)
     BaseVirtAddr(String),
-    /// Allow a PCI device (-a <pci_addr>)
+    /// Allow a PCI device (`-a <pci_addr>`)
     Allow(String),
     /// Custom argument (pass-through)
     Custom(String),
@@ -72,8 +72,11 @@ impl EalOption {
 /// DPDK process type for multi-process support
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessType {
+    /// Initialize shared DPDK resources for a process group.
     Primary,
+    /// Attach to shared resources created by a primary process.
     Secondary,
+    /// Let EAL detect whether this process is primary or secondary.
     Auto,
 }
 
@@ -90,13 +93,21 @@ impl ProcessType {
 /// DPDK log levels
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
+    /// The system is unusable.
     Emergency,
+    /// Immediate action is required.
     Alert,
+    /// A critical condition needs attention.
     Critical,
+    /// An operation failed.
     Error,
+    /// A condition may cause a failure.
     Warning,
+    /// A significant but normal event occurred.
     Notice,
+    /// General operational information.
     Info,
+    /// Detailed diagnostics for troubleshooting.
     Debug,
     /// Custom numeric level (1-8)
     Level(u8),
@@ -169,49 +180,49 @@ impl EalBuilder {
         self
     }
 
-    /// Add a virtual device (--vdev=<device>)
+    /// Add a virtual device (`--vdev=<device>`)
     pub fn vdev(mut self, device: impl Into<String>) -> Self {
         self.options.push(EalOption::Vdev(device.into()));
         self
     }
 
-    /// Set core mask in hex (-c <mask>)
+    /// Set core mask in hex (`-c <mask>`)
     pub fn core_mask(mut self, mask: impl Into<String>) -> Self {
         self.options.push(EalOption::CoreMask(mask.into()));
         self
     }
 
-    /// Set core list (-l <list>)
+    /// Set core list (`-l <list>`)
     pub fn core_list(mut self, list: impl Into<String>) -> Self {
         self.options.push(EalOption::CoreList(list.into()));
         self
     }
 
-    /// Set number of memory channels (-n <num>)
+    /// Set number of memory channels (`-n <num>`)
     pub fn memory_channels(mut self, n: u32) -> Self {
         self.options.push(EalOption::MemoryChannels(n));
         self
     }
 
-    /// Set process type for multi-process (--proc-type=<type>)
+    /// Set process type for multi-process (`--proc-type=<type>`)
     pub fn process_type(mut self, pt: ProcessType) -> Self {
         self.options.push(EalOption::ProcessType(pt));
         self
     }
 
-    /// Set file prefix for multi-process (--file-prefix=<prefix>)
+    /// Set file prefix for multi-process (`--file-prefix=<prefix>`)
     pub fn file_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.options.push(EalOption::FilePrefix(prefix.into()));
         self
     }
 
-    /// Set memory per socket in MB (--socket-mem=<amounts>)
+    /// Set memory per socket in MB (`--socket-mem=<amounts>`)
     pub fn socket_mem(mut self, mem: impl Into<String>) -> Self {
         self.options.push(EalOption::SocketMem(mem.into()));
         self
     }
 
-    /// Set log level (--log-level=<level>)
+    /// Set log level (`--log-level=<level>`)
     pub fn log_level(mut self, level: LogLevel) -> Self {
         self.options.push(EalOption::LogLevel(level));
         self
@@ -223,7 +234,7 @@ impl EalBuilder {
         self
     }
 
-    /// Allow a PCI device (-a <pci_addr>)
+    /// Allow a PCI device (`-a <pci_addr>`)
     pub fn allow(mut self, pci_addr: impl Into<String>) -> Self {
         self.options.push(EalOption::Allow(pci_addr.into()));
         self

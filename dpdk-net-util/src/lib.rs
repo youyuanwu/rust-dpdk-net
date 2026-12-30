@@ -58,12 +58,17 @@
 
 pub mod app;
 pub mod bridge;
+/// HTTP clients bound to a worker's reactor.
 pub mod client;
 pub mod connect;
+/// HTTP/1.1 and HTTP/2 connections and their response futures.
 pub mod connection;
 pub mod context;
+/// Transport and protocol errors returned by the HTTP adapters.
 pub mod error;
+/// Local task executor for Hyper connections on a DPDK worker.
 pub mod executor;
+/// Reuse ready HTTP connections by destination IP address and port.
 pub mod pool;
 mod tokio;
 

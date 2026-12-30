@@ -21,6 +21,7 @@ pub struct DpdkQuinnSocket {
 }
 
 impl DpdkQuinnSocket {
+    /// Wrap a bridge socket for use as a Quinn UDP endpoint.
     pub fn new(socket: BridgeUdpSocket) -> Self {
         Self {
             inner: Arc::new(socket),

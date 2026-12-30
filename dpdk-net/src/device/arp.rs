@@ -11,10 +11,15 @@ pub(crate) const ARP_FRAME_SIZE: usize = 42;
 /// Queue-local transport counters, not counts of accepted neighbor updates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ArpStats {
+    /// ARP reply copies successfully enqueued for other workers.
     pub forwarded: u64,
+    /// Forwarded replies taken from this worker's inbox.
     pub received: u64,
+    /// Reply copies dropped because a destination inbox was full.
     pub overflow: u64,
+    /// Reply copies dropped because a destination worker disconnected.
     pub disconnected: u64,
+    /// Wire ARP frames received on a queue other than the configured producer.
     pub unexpected_queue: u64,
 }
 
@@ -84,10 +89,12 @@ impl ArpFanout {
         Ok(endpoints)
     }
 
+    /// Return the RX queue served by this fan-out endpoint.
     pub fn queue_id(&self) -> u16 {
         self.queue_id
     }
 
+    /// Snapshot the counters for this queue, not the entire port.
     pub fn stats(&self) -> ArpStats {
         self.stats
     }

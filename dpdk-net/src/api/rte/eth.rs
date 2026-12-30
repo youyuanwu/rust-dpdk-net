@@ -408,7 +408,7 @@ impl EthDev {
     ///
     /// To get the actual hardware queue count, use the ethtool GCHANNELS ioctl
     /// (equivalent to `ethtool -l <interface>`) before initializing DPDK.
-    /// See [`dpdk_net_test::util::get_ethtool_channels`] for a helper function.
+    /// The workspace's `dpdk_net_test::util::get_ethtool_channels` helper does this.
     pub fn info(&self) -> Result<ffi::rte_eth_dev_info> {
         let mut info = MaybeUninit::<ffi::rte_eth_dev_info>::uninit();
         let ret = unsafe { ffi::rte_eth_dev_info_get(self.port_id, info.as_mut_ptr()) };

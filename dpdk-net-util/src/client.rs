@@ -44,15 +44,15 @@ impl Default for ClientConfig {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// use dpdk_net_util::{DpdkHttpClient, ClientConfig};
+/// ```no_run
+/// use dpdk_net_util::DpdkHttpClient;
 /// use dpdk_net::runtime::ReactorHandle;
 /// use smoltcp::wire::IpAddress;
 ///
 /// async fn run(reactor: &ReactorHandle) {
 ///     let client = DpdkHttpClient::new(reactor.clone());
 ///     let mut conn = client
-///         .connect(IpAddress::v4(10, 0, 0, 1), 8080, 1234)
+///         .connect(IpAddress::v4(10, 0, 0, 1), 8080, 0)
 ///         .await
 ///         .unwrap();
 ///
@@ -61,6 +61,7 @@ impl Default for ClientConfig {
 ///         .body(http_body_util::Empty::<bytes::Bytes>::new())
 ///         .unwrap();
 ///     let resp = conn.send_request(req).await.unwrap();
+///     println!("Status: {}", resp.status());
 /// }
 /// ```
 pub struct DpdkHttpClient {

@@ -12,10 +12,15 @@ use crate::{BoxError, Connection, Error, HttpVersion};
 /// A backend dialing failure or a protocol-layer failure.
 #[derive(Debug)]
 pub enum ClientError<E> {
+    /// The caller's connector could not establish the transport.
     Connect(E),
+    /// HTTP negotiation or request processing failed.
     Http(Error),
+    /// The request URI does not identify a destination host.
     MissingAuthority,
+    /// The URI contains user information, which the client does not forward.
     UnsupportedUserInfo,
+    /// The URI authority cannot be used as an HTTP Host header.
     InvalidHost(InvalidHeaderValue),
 }
 
@@ -53,6 +58,7 @@ pub struct Client<C> {
 }
 
 impl<C> Client<C> {
+    /// Build an HTTP/1.1 client using the supplied URI-to-transport connector.
     pub fn new(connector: C) -> Self {
         Self {
             connector,
@@ -60,6 +66,7 @@ impl<C> Client<C> {
         }
     }
 
+    /// Choose the HTTP protocol for subsequent connection handshakes.
     pub fn http_version(mut self, version: HttpVersion) -> Self {
         self.version = version;
         self

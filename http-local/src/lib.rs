@@ -72,10 +72,13 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 #[cfg(all(feature = "axum", feature = "http1"))]
 pub mod axum;
+/// One-shot requests and reusable connections over a caller-supplied transport.
 #[cfg(feature = "http1")]
 pub mod client;
+/// Worker-local HTTP handshakes, request dispatch and response futures.
 #[cfg(feature = "http1")]
 pub mod connection;
+/// Serve incoming connections on a local executor with optional graceful shutdown.
 #[cfg(feature = "http1")]
 pub mod server;
 #[cfg(feature = "tonic")]

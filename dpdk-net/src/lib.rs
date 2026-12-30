@@ -1,6 +1,8 @@
 //! Async TCP/UDP networking over DPDK and smoltcp.
 //!
-//! Sockets are worker-local and require a configured, continuously polled reactor.
+//! Sockets are worker-local. Drive their reactor on the owning thread with
+//! [`runtime::Reactor::run`] for busy polling or [`runtime::NetworkPoller`]
+//! for a choice of busy, interrupt-assisted or adaptive polling.
 //!
 //! # Examples
 //!
@@ -33,6 +35,7 @@
 //! }
 //! ```
 
+/// Low-level DPDK resource wrappers and error handling.
 pub mod api;
 pub mod device;
 pub mod runtime;

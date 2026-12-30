@@ -195,7 +195,7 @@ pub fn run_echo_server<D: Device>(
 /// Setup Ctrl+C handler that sets the running flag to false
 ///
 /// # Returns
-/// Returns an Arc<AtomicBool> that will be set to false when Ctrl+C is pressed
+/// Returns an `Arc<AtomicBool>` that will be set to false when Ctrl+C is pressed.
 pub fn setup_ctrlc_handler() -> Arc<AtomicBool> {
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();

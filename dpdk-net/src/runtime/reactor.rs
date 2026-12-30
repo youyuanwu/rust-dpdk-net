@@ -1,7 +1,6 @@
 //! Async reactor for DPDK + smoltcp networking.
 //!
-//! The reactor drives the network stack by continuously polling DPDK for packets
-//! and processing them through smoltcp.
+//! Each reactor turn polls DPDK for packets and processes them through smoltcp.
 
 use crate::device::DpdkDevice;
 
@@ -51,8 +50,11 @@ const DEFAULT_INGRESS_BATCH_SIZE: usize = 32;
 /// Wakers are managed by smoltcp's socket API directly via
 /// `register_recv_waker()` and `register_send_waker()`.
 pub struct ReactorInner<D: Device> {
+    /// Packet device polled by this reactor.
     pub device: D,
+    /// Network interface and routing state owned by the worker.
     pub iface: Interface,
+    /// Sockets serviced by this interface.
     pub sockets: SocketSet<'static>,
     pub(crate) tcp_ports: TcpPortRegistry,
     pub(crate) tcp_queue: u16,
@@ -274,9 +276,10 @@ impl Reactor<DpdkDevice> {
             .min()
     }
 
-    /// Run the reactor forever, polling DPDK continuously with bounded work.
+    /// Busy-poll the reactor until `cancel` is set or the socket group closes.
     ///
-    /// Should be spawned as a background task (e.g. `tokio::task::spawn_local`).
+    /// Drive this future alongside the socket tasks on the same thread.
+    /// For a Tokio `LocalSet` example, see the [runtime module](crate::runtime).
     ///
     /// To avoid DoS from packet floods, this uses `poll_ingress_single()` to process
     /// packets in batches, yielding between batches. This ensures that even under
@@ -287,23 +290,16 @@ impl Reactor<DpdkDevice> {
     ///
     /// # Example
     ///
-    /// ```ignore
+    /// ```no_run
     /// # use dpdk_net::device::DpdkDevice;
     /// # use dpdk_net::runtime::Reactor;
     /// # use smoltcp::iface::Interface;
     /// # use std::cell::Cell;
     /// # use std::rc::Rc;
-    /// # async fn example(device: DpdkDevice, iface: Interface) {
+    /// # async fn example(device: DpdkDevice, iface: Interface, cancel: Rc<Cell<bool>>) {
     /// let reactor = Reactor::new(device, iface);
-    /// let handle = reactor.handle();
-    /// let cancel = Rc::new(Cell::new(false));
-    ///
-    /// // Spawn reactor as background task
-    /// tokio::task::spawn_local(async move {
-    ///     reactor.run(cancel).await;
-    /// });
-    ///
-    /// // Now use handle to create sockets...
+    /// // Another local task sets the shared cancellation flag.
+    /// reactor.run(cancel).await;
     /// # }
     /// ```
     pub async fn run(self, cancel: Rc<Cell<bool>>) {

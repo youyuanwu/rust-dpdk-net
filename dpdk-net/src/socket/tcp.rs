@@ -18,13 +18,21 @@ use std::task::{Context, Poll};
 /// Error initiating a TCP connection in a reactor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectError {
+    /// The socket is not in a state that permits an active open.
     InvalidState,
+    /// The local or remote endpoint is not usable for this connection.
     Unaddressable,
+    /// The requested local TCP port is already reserved.
     AddrInUse,
+    /// No free ephemeral port meets the connection's placement requirements.
     NoEphemeralPorts,
+    /// Replies to the requested source port would reach a different RX queue.
     WrongQueue,
+    /// The device's RSS settings changed, closing admission for new connections.
     RssChanged,
+    /// Multi-queue active opens require shared port ownership and a reply steering policy.
     Unsupported,
+    /// Reading device or RSS settings failed with the given DPDK error.
     Device(crate::api::Errno),
 }
 
@@ -85,8 +93,11 @@ impl From<ConnectError> for io::Error {
 /// Error binding a TCP listener in a reactor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenError {
+    /// The socket cannot enter the listening state.
     InvalidState,
+    /// The requested listen endpoint is not usable.
     Unaddressable,
+    /// The requested TCP port is already reserved.
     AddrInUse,
 }
 

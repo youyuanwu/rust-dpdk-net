@@ -1,5 +1,15 @@
 use std::path::PathBuf;
 
+#[derive(Debug)]
+struct HeaderDocs;
+
+impl bindgen::callbacks::ParseCallbacks for HeaderDocs {
+    fn process_comment(&self, comment: &str) -> Option<String> {
+        // Preserve Doxygen text without treating C arrays as links or prose as Rust.
+        Some(format!("```text\n{comment}\n```"))
+    }
+}
+
 fn main() {
     // Rebuild if wrapper files change
     println!("cargo:rerun-if-changed=include/wrapper.h");
@@ -38,6 +48,7 @@ fn generate_bindings(cflags: &[String]) {
     cc_builder.compile("dpdk_wrapper");
 
     let bgbuilder = bindgen::builder()
+        .parse_callbacks(Box::new(HeaderDocs))
         .clang_args(cflags)
         // generate all the wrapper functions defined in csrc/header.h
         .allowlist_function("rte_.*_")

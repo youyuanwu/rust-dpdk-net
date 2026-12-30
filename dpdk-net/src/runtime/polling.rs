@@ -22,8 +22,11 @@ pub enum PollMode {
     Busy,
     /// Wait for notifications after the first idle turn.
     Interrupt,
-    /// Count consecutive idle reactor turns, not packets or elapsed time.
-    Adaptive { idle_poll_threshold: NonZeroU32 },
+    /// Poll through short idle periods before waiting for RX notifications.
+    Adaptive {
+        /// Consecutive idle reactor turns before waiting, not packets or elapsed time.
+        idle_poll_threshold: NonZeroU32,
+    },
 }
 
 impl PollMode {

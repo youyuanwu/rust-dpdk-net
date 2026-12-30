@@ -19,7 +19,7 @@ See [the TCP/UDP tool instructions](../../tests/e2e/tcp-rss/README.md).
 
 ## What it does
 
-- Binds to eth1 (10.0.0.5) using DPDK
+- Uses the dedicated `eth1` data interface (`10.0.0.5` in this example)
 - Starts a TCP server listening on port 8080
 - Echoes back any data received from clients
 - Uses smoltcp for the TCP/IP stack
@@ -53,18 +53,11 @@ python3 -c "import socket; s=socket.socket(); s.connect(('10.0.0.5', 8080)); s.s
 
 Type any message and it will be echoed back.
 
-## Test through public ip.
-Primary public ip is used by ssh.
-So the vm has 2 public ip. The second one is bound to eth1 where dpdk operates on.
-
 ## Why not test from the same machine?
 
-When DPDK binds to eth1, that NIC is removed from the kernel's control. If you try to connect from eth0 on the same machine:
-- Both eth0 (10.0.0.4) and eth1 (10.0.0.5) are on the same subnet
-- The kernel on eth0 can't ARP to eth1 because it's no longer managed by the kernel
-- Connections will fail with "Connection refused"
-
-You need to test from a **different physical machine** on the same network.
+Use a separate host or VM on the data network. A connection to a local
+address can take the kernel's loopback path instead of reaching the DPDK
+receive queues. Keep SSH on the management interface.
 
 ## Stopping the server
 
@@ -94,7 +87,8 @@ Press `Ctrl+C` to gracefully shutdown the server.
 
 ## Notes
 
-- The server automatically detects eth1's IP address and gateway
-- Uses RSS for multi-queue support (if configured)
-- Runs single-threaded poll loop with 100μs sleep
-- Prints status updates every 10 seconds when connected
+- The [server](dpdk_tcp_server.rs) reads `eth1`'s IPv4 address and combined
+  channel count before EAL starts. It uses the default gateway or `10.0.0.1`
+  if none is detected.
+- `DpdkApp` runs one busy-polling worker per queue. Multi-queue operation uses RSS.
+- Ctrl+C stops the workers and prints a summary shared across all queues.

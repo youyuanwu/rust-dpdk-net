@@ -25,6 +25,7 @@ impl DeviceProfile {
         }
     }
 
+    /// Return the packet I/O port, which may differ from the RX notification port.
     pub fn port_id(&self) -> PortId {
         self.port_id
     }

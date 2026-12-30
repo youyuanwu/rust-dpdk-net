@@ -30,6 +30,7 @@ impl std::fmt::Debug for DpdkQuinnRuntime {
 }
 
 impl DpdkQuinnRuntime {
+    /// Use the supplied DPDK bridge for Quinn's UDP sockets and Tokio for timers and tasks.
     pub fn new(bridge: DpdkBridge) -> Self {
         Self { bridge }
     }

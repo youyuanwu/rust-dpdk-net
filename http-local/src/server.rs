@@ -26,9 +26,15 @@ use crate::LocalExecutor;
 /// An accept failure, task failure or explicitly configured drain timeout.
 #[derive(Debug)]
 pub enum ServeError<E> {
+    /// The incoming stream reported an error accepting a connection.
     Accept(E),
+    /// A connection task panicked or was cancelled.
     Task(JoinError),
-    ShutdownTimeout { remaining: usize },
+    /// The graceful shutdown deadline expired before all connections drained.
+    ShutdownTimeout {
+        /// Connection tasks still tracked when the deadline expired, before cancellation.
+        remaining: usize,
+    },
 }
 
 impl<E: fmt::Display> fmt::Display for ServeError<E> {
@@ -86,6 +92,7 @@ pub struct Serve<'a, I, S, F = Pending<()>> {
 }
 
 impl<'a, I, S, F> Serve<'a, I, S, F> {
+    /// Stop accepting new connections when the signal resolves and drain the active ones.
     pub fn with_graceful_shutdown<G>(self, shutdown: G) -> Serve<'a, I, S, G>
     where
         G: Future<Output = ()>,

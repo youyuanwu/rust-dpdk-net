@@ -1,3 +1,5 @@
+//! Virtual DPDK devices, test helpers and example servers for `dpdk-net`.
+
 pub mod app;
 pub mod eal;
 pub mod eth_dev_config;
@@ -267,7 +269,7 @@ pub mod util {
     /// * `gateway_ip` - The gateway's IP address
     ///
     /// # Returns
-    /// A Vec<u8> containing the complete Ethernet frame with ARP reply
+    /// A `Vec<u8>` containing the complete Ethernet frame with ARP reply
     pub fn build_arp_reply(
         our_mac: [u8; 6],
         our_ip: [u8; 4],

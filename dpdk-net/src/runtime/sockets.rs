@@ -192,6 +192,7 @@ impl ReactorHandle {
         inner.device.discard_pending_packets();
     }
 
+    /// Whether this reactor has closed its local socket scope to new sockets.
     pub fn is_shutdown(&self) -> bool {
         self.inner.borrow().socket_scope_closed
     }
@@ -220,10 +221,12 @@ impl ReactorHandle {
         inner.tcp_ports.is_closed() || inner.udp_ports.is_closed()
     }
 
+    /// Whether the shared TCP port registry has stopped admitting sockets.
     pub fn tcp_group_closed(&self) -> bool {
         self.inner.borrow().tcp_ports.is_closed()
     }
 
+    /// Whether the shared UDP port registry has stopped admitting sockets.
     pub fn udp_group_closed(&self) -> bool {
         self.inner.borrow().udp_ports.is_closed()
     }

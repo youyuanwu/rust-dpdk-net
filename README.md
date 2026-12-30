@@ -23,36 +23,37 @@ In the [net-bench](https://github.com/youyuanwu/net-bench) 64-byte echo test on 
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
-│                        Application Layer                            │
-│   (axum, tonic gRPC, tonic-h3 gRPC/H3, hyper, TcpStream, UdpSocket)│
+│                          Application Layer                          │
+│  (axum, tonic gRPC, tonic-h3 gRPC/H3, hyper, TcpStream, UdpSocket)  │
 └─────────────────────────────────────────────────────────────────────┘
                                    │
                                    ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                       Framework Layer                               │
-│   http-local (local HTTP client/server, optional axum)               │
-│   dpdk-net-util (DpdkApp, WorkerContext, DPDK HTTP adapters)           │
-│   dpdk-net-tonic (DPDK axum serve, tonic serve/channel)               │
+│                           Framework Layer                           │
+│   http-local (local HTTP client/server, optional axum)              │
+│   dpdk-net-util (DpdkApp, WorkerContext, DPDK HTTP adapters)        │
+│   dpdk-net-tonic (DPDK axum serve, tonic serve/channel)             │
 └─────────────────────────────────────────────────────────────────────┘
                                    │
                                    ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                    Async Runtime Layer                               │
+│                         Async Runtime Layer                         │
+│               RX polling: busy, interrupt or adaptive               │
 └─────────────────────────────────────────────────────────────────────┘
                                    │
                                    ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                      TCP/IP Stack (smoltcp)                         │
+│                        TCP/IP Stack (smoltcp)                       │
 └─────────────────────────────────────────────────────────────────────┘
                                    │
                                    ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                     DPDK (kernel-bypass I/O)                        │
+│                       DPDK (kernel-bypass I/O)                      │
 └─────────────────────────────────────────────────────────────────────┘
                                    │
                                    ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                         Hardware NIC                                │
+│                             Hardware NIC                            │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -61,11 +62,15 @@ In the [net-bench](https://github.com/youyuanwu/net-bench) 64-byte echo test on 
 - **Async/await support** - `TcpListener`, `TcpStream` with `futures_io::AsyncRead`/`AsyncWrite`; runtime-agnostic
 - **axum integration** - Serve axum `Router` directly on DPDK sockets (`dpdk-net-tonic`)
 - **tonic gRPC** - gRPC server and client over DPDK (`dpdk-net-tonic`)
-- **QUIC ([Quinn](https://github.com/quinn-rs/quinn))** - Quinn endpoints over DPDK UDP sockets (`dpdk-net-util` feature: `quinn`)
+- **QUIC ([Quinn](https://github.com/quinn-rs/quinn))** - Quinn endpoints over DPDK UDP sockets via [dpdk-net-quinn](dpdk-net-quinn/README.md)
 - **gRPC over HTTP/3** - [tonic-h3](https://github.com/youyuanwu/tonic-h3) gRPC via QUIC/H3 over DPDK
 - **HTTP client** - `DpdkHttpClient` for HTTP/1.1 and HTTP/2 requests (`dpdk-net-util`)
 - **Multi-queue scaling** - RSS (Receive Side Scaling) distributes connections across CPU cores
 - **DpdkApp framework** - Lcore-based application runner with per-queue smoltcp stacks
+- **[RX polling modes](dpdk-net-util/README.md#rx-polling-modes)** - `DpdkApp` busy-polls by default.
+  On Linux, `Interrupt` lets workers sleep after one idle turn; `Adaptive` waits
+  for a configurable number of consecutive idle turns. Both are experimental
+  and require an independent RX interrupt vector per queue.
 - **CPU affinity** - Worker threads pinned to cores for optimal cache locality
 
 ## Crates
@@ -77,6 +82,7 @@ In the [net-bench](https://github.com/youyuanwu/net-bench) 64-byte echo test on 
 | `http-local` | Transport-neutral local HTTP clients/servers and optional axum/tonic integration; no DPDK required |
 | `dpdk-net-util` | `DpdkApp`, `WorkerContext`, DPDK HTTP client/pool, shared `LocalExecutor` re-export, OS-thread bridges |
 | `dpdk-net-tonic` | DPDK axum serving, tonic gRPC serving/channels and native-transport bridges |
+| `dpdk-net-quinn` | Quinn runtime and UDP socket adapter over the DPDK bridge |
 | `dpdk-net-test` | Test harness, example servers, integration tests |
 
 ## Documentation
